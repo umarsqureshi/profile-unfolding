@@ -1,0 +1,114 @@
+# Two-channel Gaussian experiment.
+
+run:
+  n_runs: 5
+  seed: 42
+  device: auto
+  eval_split: test
+  n_bins: 50
+  methods: [ran, profile_ran, omnifold, profile_omnifold, aussie, profile_aussie]
+
+experiment:
+  name: gaussian
+  n_events: 2000000        # split into disjoint Simulation and Data halves
+  mc_mean: 0.0
+  data_mean: 0.8
+  truth_std: 1.0
+  noise_std_ch1: 1.0
+  mismatch_mode: weight_data   # Data carry the weight N(0.8, 1) / N(0, 1)
+  disjoint_pools: true
+  val_frac: 0.1
+  test_frac: 0.3
+  nuisance:
+    name: theta
+    nominal: 1.0
+    true_value: 1.5
+    init: 1.0
+    train_range: [0.5, 2.5]
+    search_range: [0.8, 2.0]
+    grid_points: 30
+    include_anchors: true
+
+wfunction:
+  topology: analytic_gaussian
+  channel: 1               # Y2 carries the nuisance
+  clip_min: 0.0
+  clip_max: 1000.0
+  winsorize_pct: null
+
+theta:
+  split: fit               # Data events of the train + val splits
+  penalty_center: null
+  penalty_sigma: 1.0
+
+method_defaults:
+  ran:
+    epochs: 500
+    batch_size: 8192
+    n_critic: 3
+    n_generator: 2
+    gp_lambda: 10.0
+    lambda_mean: 1.0
+    lambda_var: 0.1
+    weight_clamp: 10.0     # on g(z)
+    effective_clamp: null  # no clip on g(z) w
+    eval_every: 10
+    reco_val_bins: 20      # per detector feature, binned jointly for selection
+    pretrain_steps: 50
+    pretrain_lr: 1.0e-3
+    theta_warmup_epochs: 0
+    theta_update_every: 5
+    generator: {width: 50, depth: 3, norm: batch, dropout: 0.0, output: exp}
+    critic: {width: 50, depth: 3, norm: layer, dropout: 0.0, spectral_norm: null, clamp: 10.0}
+    optimizer_generator: {name: rmsprop, lr: 2.0e-4}
+    optimizer_critic: {name: rmsprop, lr: 2.0e-4}
+
+  omnifold:
+    iterations: 10
+    weight_clip: 10.0
+    classifier:
+      width: 50
+      depth: 3
+      act: relu
+      epochs: 5
+      patience: 3
+      batch_size: 10000
+      optimizer: {name: adam, lr: 1.0e-3}
+
+  aussie:
+    epochs: 200
+    batch_size: 2048
+    patience: 20
+    log_every: 20
+    theta_mode: grid       # grid | gradient
+    theta_warmup_epochs: 20
+    theta_update_every: 10
+    kernel_scale: median
+    kernel_p: 2.0
+    weight_regularizer: null
+    weight_clamp: 10.0     # on nu(z)
+    effective_clamp: 10.0  # on nu(z) w during training
+    unfolder: {width: 32, depth: 3, act: silu}
+    optimizer: {name: radam, lr: 1.0e-3, weight_decay: 0.0}
+    optimizer_theta: {name: sgd, lr: 1.0e-2, momentum: 0.0}   # theta_mode: gradient
+    classifier:
+      width: 128
+      depth: 3
+      act: silu
+      epochs: 50
+      patience: 10
+      batch_size: 512
+      log_every: 10
+      optimizer: {name: adam, lr: 5.0e-3}
+
+methods:
+  ran:
+    generator: {output: log_softplus}
+  profile_ran:
+    critic: {spectral_norm: false}
+
+plot:
+  split_ratio: true
+  truth_ratio_ylim: [0.7, 1.3]
+  truth_unprofiled_ylim: [0.5, 1.5]
+  reco_ratio_ylim: [0.7, 1.3]

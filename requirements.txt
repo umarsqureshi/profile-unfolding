@@ -1,0 +1,6 @@
+numpy>=1.24
+scipy>=1.10
+torch>=2.1
+PyYAML>=6.0
+matplotlib>=3.7
+energyflow>=1.3    # CMS Open Data download only
