@@ -122,4 +122,4 @@ plot:
   truth_ratio_ylim: [0.7, 1.3]
   truth_unprofiled_ylim: [0.5, 1.5]
   reco_ratio_ylim: [0.5, 1.5]
-  reco_xlims: {pt_diff_cor: [0.0, 350.0]}
+  reco_xlims: {pt_diff_cor: [-150.0, 300.0]}   # Y2 is signed

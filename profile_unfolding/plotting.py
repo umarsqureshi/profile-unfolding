@@ -211,7 +211,11 @@ def plot_reco_closure(exp: Experiment, bundles: list[ResultBundle], wgrids: dict
                            unprofiled_ylim)
         ax.set_yscale("log")
         ax.set_ylabel("Normalized Density")
-        ax.legend(ncols=2)
+        # leave room below the curves for the legend
+        rows = -(-len(ax.get_legend_handles_labels()[1]) // 2)
+        lo, hi = ax.get_ylim()
+        ax.set_ylim(bottom=lo * (lo / hi) ** (0.14 * rows))
+        ax.legend(ncols=2, loc="lower center")
         _save(fig, out_dir, f"reco_closure_{obs.name}")
 
 
