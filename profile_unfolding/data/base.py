@@ -118,6 +118,7 @@ class Experiment(ABC):
     splits: dict[str, dict[str, np.ndarray]] = field(init=False, default_factory=dict)
     observables_z: tuple[Observable, ...] = ()
     observables_x: tuple[Observable, ...] = ()
+    standardization: Optional[object] = field(init=False, default=None)
 
     @property
     @abstractmethod

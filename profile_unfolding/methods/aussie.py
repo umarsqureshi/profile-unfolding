@@ -87,6 +87,7 @@ class AussieMethod(Method):
 
         classifier = get_reco_classifier(ctx, cfg.classifier, verbose=ctx.verbose)
         self._wfunc = ctx.wfunc
+        self._standardization = exp.standardization
         sim = exp.sim
         w_norm = sim.w / max(sim.w.mean(), 1e-12)
         tensors = {}
@@ -210,7 +211,10 @@ class AussieMethod(Method):
         if self.profile:
             if theta_param is not None:
                 m_alt = theta_param.expand(len(z)).unsqueeze(-1)
-                lw_total = lw_z + self._wfunc.logw_torch(z, x, m_alt).squeeze(-1)
+                # the w-function takes physical units
+                z_phys, x_phys = (z, x) if self._standardization is None \
+                    else self._standardization.reverse(z, x)
+                lw_total = lw_z + self._wfunc.logw_torch(z_phys, x_phys, m_alt).squeeze(-1)
             else:
                 lw_total = lw_z + logw_resp
             lw_total = _clamp_logw(lw_total, self.cfg.get("effective_clamp"))

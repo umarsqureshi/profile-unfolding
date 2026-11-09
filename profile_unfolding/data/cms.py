@@ -34,6 +34,44 @@ def resolve_cache_dir(cache_dir: Optional[str] = None) -> str:
     return os.path.normpath(path)
 
 
+def _like(values, constant):
+    """`constant` as an array or tensor of the same type as `values`."""
+    if isinstance(values, np.ndarray):
+        return np.asarray(constant, dtype=values.dtype)
+    return values.new_tensor(constant)
+
+
+@dataclass(frozen=True)
+class Standardization:
+    """Per-feature shift and scale mapping physical features to network inputs.
+    The maps accept numpy arrays or torch tensors."""
+
+    shift_z: np.ndarray
+    scale_z: np.ndarray
+    shift_x: np.ndarray
+    scale_x: np.ndarray
+
+    def __post_init__(self):
+        if not (np.all(np.asarray(self.scale_z) > 0)
+                and np.all(np.asarray(self.scale_x) > 0)):
+            raise ValueError("Standardization scales must be positive, got "
+                             f"z={self.scale_z}, x={self.scale_x}")
+
+    def forward(self, z, x):
+        return ((z - _like(z, self.shift_z)) / _like(z, self.scale_z),
+                (x - _like(x, self.shift_x)) / _like(x, self.scale_x))
+
+    def reverse(self, z, x):
+        return (z * _like(z, self.scale_z) + _like(z, self.shift_z),
+                x * _like(x, self.scale_x) + _like(x, self.shift_x))
+
+
+def _weighted_moments(values: np.ndarray, weights: np.ndarray):
+    """Per-feature weighted mean and standard deviation."""
+    mean = np.average(values, axis=0, weights=weights)
+    return mean, np.sqrt(np.average((values - mean) ** 2, axis=0, weights=weights))
+
+
 @dataclass
 class CMSJetsExperiment(Experiment):
     """`jet_gen` / `jet_rec` hold every jet of every event (NaN-padded)."""
@@ -70,6 +108,34 @@ class CMSJetsExperiment(Experiment):
     def mismatch_weight(self, z_phys: np.ndarray) -> np.ndarray:
         z = np.asarray(z_phys, dtype=np.float64).reshape(-1) / self.tilt_scale
         return z * np.exp(z)
+
+    def standardize(self) -> None:
+        """Fit the weighted mean and std on the train splits and rewrite the
+        network inputs. `x` is fitted on the Data; `z` on the Simulation, since
+        particle-level Data is not observable. `*_phys` stay in physical units."""
+        sim_train, data_train = self.subset("sim", "train"), self.subset("data", "train")
+        shift_z, scale_z = _weighted_moments(sim_train.z_phys, sim_train.w)
+        shift_x, scale_x = _weighted_moments(data_train.x_phys, data_train.w)
+        self.standardization = Standardization(shift_z, scale_z, shift_x, scale_x)
+        for sample in (self.sim, self.data):
+            z, x = self.standardization.forward(sample.z_phys, sample.x_phys)
+            sample.z, sample.x = z.astype(np.float32), x.astype(np.float32)
+
+    def describe(self) -> str:
+        text = super().describe()
+        if self.standardization is None:
+            return text
+        s = self.standardization
+        sim_train, data_train = self.subset("sim", "train"), self.subset("data", "train")
+        z_mean, z_std = _weighted_moments(sim_train.z, sim_train.w)
+        x_mean, x_std = _weighted_moments(data_train.x, data_train.w)
+        return "\n".join([
+            text,
+            f"  standardization: z shift={s.shift_z} scale={s.scale_z} "
+            f"(Simulation train), x shift={s.shift_x} scale={s.scale_x} (Data train)",
+            f"  standardized train inputs: z mean={z_mean} std={z_std}, "
+            f"x mean={x_mean} std={x_std}",
+        ])
 
 
 def _observables():
@@ -176,7 +242,7 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> CMSJetsExperiment:
         name="cms", nuisance=nuisance, observables_z=obs_z,
         observables_x=obs_x, jet_gen=jet_gen, jet_rec=jet_rec,
         tilt_scale=float(cfg.get("tilt_scale", 1.0)))
-    return exp.build(
+    exp.build(
         mismatch_mode=str(cfg.mismatch_mode),
         disjoint_pools=bool(cfg.disjoint_pools),
         val_frac=float(cfg.val_frac),
@@ -185,3 +251,6 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> CMSJetsExperiment:
         n_data=cfg.get("n_data", None),
         seed=seed,
     )
+    if cfg.get("standardize", False):
+        exp.standardize()
+    return exp

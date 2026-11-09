@@ -22,6 +22,7 @@ experiment:
   disjoint_pools: false
   val_frac: 0.1
   test_frac: 0.3
+  standardize: false       # shift and scale the method-network inputs, fitted on the train split
   nuisance:
     name: m
     nominal: 1.0
@@ -34,6 +35,7 @@ experiment:
 
 wfunction:
   topology: dual_bce
+  standardize: false       # also standardize the w-network inputs; needs experiment.standardize
   ensemble: 10
   aggregate: median
   clip_min: 0.0
