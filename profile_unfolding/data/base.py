@@ -22,7 +22,9 @@ class Nuisance:
 
     `train_range` is what the w-function is trained on, `search_range` what is
     profiled over. With `include_anchors`, the nominal, initial and true values
-    are inserted into the grid when the uniform spacing misses them.
+    are inserted into the grid when the uniform spacing misses them. The
+    Simulation is at the nominal value, or with `sim_prior` at a value drawn
+    per event from U(train_range), which must then contain the search range.
     """
 
     name: str = "m"
@@ -33,6 +35,13 @@ class Nuisance:
     search_range: tuple[float, float] = (0.5, 2.0)
     grid_points: int = 31
     include_anchors: bool = True
+    sim_prior: bool = False
+
+    def __post_init__(self):
+        lo, hi = self.train_range
+        if self.sim_prior and not lo <= min(self.search_range) <= max(self.search_range) <= hi:
+            raise ValueError(f"sim_prior needs search_range {self.search_range} "
+                             f"inside train_range {self.train_range}")
 
     @property
     def anchors(self) -> tuple[float, ...]:
@@ -118,6 +127,8 @@ class Experiment(ABC):
     splits: dict[str, dict[str, np.ndarray]] = field(init=False, default_factory=dict)
     observables_z: tuple[Observable, ...] = ()
     observables_x: tuple[Observable, ...] = ()
+    standardization: Optional[object] = field(init=False, default=None)
+    mismatch_mode: Optional[str] = field(init=False, default=None)
 
     @property
     @abstractmethod
@@ -135,6 +146,17 @@ class Experiment(ABC):
     @abstractmethod
     def mismatch_weight(self, z_phys: np.ndarray) -> np.ndarray:
         """Unnormalised weight defining the Generation/Truth mismatch."""
+
+    def truth_ratio(self, z_phys: np.ndarray) -> np.ndarray:
+        """nu*(z), unnormalised: the truth-level weight that takes the
+        Simulation to the Data truth."""
+        tilt = self.mismatch_weight(z_phys)
+        if self.mismatch_mode == "resample_sim":
+            return 1.0 / tilt
+        if self.mismatch_mode == "weight_data":
+            return tilt
+        raise ValueError(f"truth_ratio needs a built experiment, got "
+                         f"mismatch_mode={self.mismatch_mode!r}")
 
     def build(self, mismatch_mode: str, disjoint_pools: bool, val_frac: float,
               test_frac: float, n_sim: Optional[int] = None,
@@ -172,14 +194,17 @@ class Experiment(ABC):
         else:
             raise ValueError(f"Unknown mismatch_mode '{mismatch_mode}'")
 
-        m_sim = np.full((len(sim_idx), 1), nominal)
+        self.mismatch_mode = mismatch_mode
+        self.splits = {
+            "sim": _make_split(len(sim_idx), val_frac, test_frac, rng),
+            "data": _make_split(len(data_idx), val_frac, test_frac, rng),
+        }
+        # drawn last, so the events and splits do not depend on sim_prior
+        m_sim = (rng.uniform(*self.nuisance.train_range, size=(len(sim_idx), 1))
+                 if self.nuisance.sim_prior else np.full((len(sim_idx), 1), nominal))
         m_dat = np.full((len(data_idx), 1), true_value)
         self.sim = self._sample(sim_idx, m_sim, sim_w, "sim")
         self.data = self._sample(data_idx, m_dat, data_w, "data")
-        self.splits = {
-            "sim": _make_split(len(self.sim), val_frac, test_frac, rng),
-            "data": _make_split(len(self.data), val_frac, test_frac, rng),
-        }
         return self
 
     def _sample(self, idx, m, w, name) -> Sample:
@@ -213,6 +238,8 @@ class Experiment(ABC):
             "  splits: " + ", ".join(
                 f"{k}={len(v)}" for k, v in self.splits["sim"].items()),
         ]
+        if nu.sim_prior:
+            lines.insert(3, f"  Simulation {nu.name} ~ U{nu.train_range} per event")
         return "\n".join(lines)
 
 

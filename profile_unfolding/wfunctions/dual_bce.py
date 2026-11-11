@@ -31,8 +31,9 @@ class WRTNetwork(nn.Module):
     """3 x 50 ReLU + batch norm (dropout 0.1 after the second layer), sigmoid output."""
 
     def __init__(self, n_inputs=4, nodes=None, activation=None, sigmoid=True,
-                 dropouts=None):
+                 dropouts=None, standardization: Optional[object] = None):
         super().__init__()
+        self.standardization = standardization
         nodes = [50, 50, 50] if nodes is None else nodes
         activation = nn.ReLU() if activation is None else activation
         dropouts = [0, 0.1, 0, 0] if dropouts is None else dropouts
@@ -57,6 +58,8 @@ class WRTNetwork(nn.Module):
         return torch.cat([R, T, theta], dim=1)
 
     def forward(self, T, R, theta):
+        if self.standardization is not None:
+            T, R = self.standardization.forward(T, R)
         out = self.layers(self.inputs(T, R, theta))
         if self.sigmoid:
             return out / (1 - out + 1e-14)
@@ -166,6 +169,7 @@ class DualBCEWFunction:
     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
     eval_batch_size: int = 100_000
     exp: Optional[Experiment] = None
+    standardization: Optional[object] = None
 
     @torch.no_grad()
     def w_on(self, sample: Sample, m_alt: float) -> np.ndarray:
@@ -234,7 +238,8 @@ class DualBCEWFunction:
             "wRT": [n.state_dict() for n in self.wRT_list],
             "wT": [n.state_dict() for n in self.wT_list],
             "meta": {"nominal": self.nominal, "aggregate": self.aggregate,
-                     "clip_max": self.clip_max, "clip_min": self.clip_min},
+                     "clip_max": self.clip_max, "clip_min": self.clip_min,
+                     "standardization": self.standardization},
         }, path)
 
     @classmethod
@@ -243,11 +248,13 @@ class DualBCEWFunction:
              device=torch.device("cpu")) -> "DualBCEWFunction":
         payload = torch.load(path, map_location=device, weights_only=False)
         meta = payload["meta"]
+        standardization = meta.get("standardization")
         nets = []
         for key, net_cls, n_inputs in (("wRT", WRTNetwork, 4), ("wT", WTNetwork, 2)):
             members = []
             for state in payload[key]:
-                net = net_cls(n_inputs=n_inputs).double().to(device)
+                net = net_cls(n_inputs=n_inputs,
+                              standardization=standardization).double().to(device)
                 net.load_state_dict(state)
                 net.eval()
                 members.append(net)
@@ -255,7 +262,8 @@ class DualBCEWFunction:
         return cls(wRT_list=nets[0], wT_list=nets[1], nominal=meta["nominal"],
                    aggregate=aggregate or meta["aggregate"],
                    clip_max=meta["clip_max"], clip_min=meta["clip_min"],
-                   device=device, eval_batch_size=eval_batch_size, exp=exp)
+                   device=device, eval_batch_size=eval_batch_size, exp=exp,
+                   standardization=standardization)
 
 
 def train_dual_w_function(exp: Experiment, cfg, device: torch.device,
@@ -270,6 +278,12 @@ def train_dual_w_function(exp: Experiment, cfg, device: torch.device,
     max_epoch = int(cfg.epochs)
     lo, hi = exp.nuisance.train_range
     m_ref = float(exp.nuisance.nominal)
+    standardization = None
+    if cfg.get("standardize", False):
+        standardization = exp.standardization
+        if standardization is None:
+            raise ValueError("wfunction.standardize needs experiment.standardize: "
+                             "true, which provides the fitted constants")
 
     pool = np.arange(exp.n_events)
     lead_gen, sub_gen, lead_sim, sub_sim = _pairs(exp, pool)
@@ -310,10 +324,10 @@ def train_dual_w_function(exp: Experiment, cfg, device: torch.device,
         val_loader = _TensorBatches(tensors, ds_val.indices, batch_size,
                                     shuffle=False, device=device)
 
-        wRT = _fit(WRTNetwork(n_inputs=4).double().to(device), train_loader,
-                   val_loader, lr, max_epoch, patience, device, verbose)
-        wT = _fit(WTNetwork(n_inputs=2).double().to(device), train_loader,
-                  val_loader, lr, max_epoch, patience, device, verbose)
+        wRT = _fit(WRTNetwork(n_inputs=4, standardization=standardization).double().to(device),
+                   train_loader, val_loader, lr, max_epoch, patience, device, verbose)
+        wT = _fit(WTNetwork(n_inputs=2, standardization=standardization).double().to(device),
+                  train_loader, val_loader, lr, max_epoch, patience, device, verbose)
         wRT_list.append(wRT)
         wT_list.append(wT)
 
@@ -323,7 +337,7 @@ def train_dual_w_function(exp: Experiment, cfg, device: torch.device,
         clip_max=float(cfg.get("clip_max", 20.0)),
         clip_min=float(cfg.get("clip_min", 0.0)),
         device=device, eval_batch_size=int(cfg.get("eval_batch_size", 100_000)),
-        exp=exp)
+        exp=exp, standardization=standardization)
     if verbose:
         print(diagnose(wfunc, exp))
     return wfunc

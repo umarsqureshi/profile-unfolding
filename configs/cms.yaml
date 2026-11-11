@@ -22,6 +22,7 @@ experiment:
   disjoint_pools: false
   val_frac: 0.1
   test_frac: 0.3
+  standardize: false       # shift and scale the method-network inputs, fitted on the train split
   nuisance:
     name: m
     nominal: 1.0
@@ -34,6 +35,7 @@ experiment:
 
 wfunction:
   topology: dual_bce
+  standardize: false       # also standardize the w-network inputs; needs experiment.standardize
   ensemble: 10
   aggregate: median
   clip_min: 0.0
@@ -85,31 +87,32 @@ method_defaults:
       optimizer: {name: adam, lr: 1.0e-3}
 
   aussie:
-    epochs: 3
-    batch_size: 2048
-    patience: 2
-    log_every: 1
-    theta_mode: grid
+    epochs: 50
+    batch_size: 4096
+    patience: 5
+    log_every: 5
+    theta_mode: gradient
     theta_warmup_epochs: 1
     theta_update_every: 1
-    kernel_scale: median
+    kernel_scale: 1.0
     kernel_p: 2.0
     weight_regularizer: bregman
-    lambda_barrier: 0.01
+    lambda_barrier: 1.0e-3
     weight_clamp: 10.0
     effective_clamp: 10.0
-    unfolder: {width: 32, depth: 3, act: silu}
-    optimizer: {name: radam, lr: 1.0e-3, weight_decay: 0.0}
+    unfolder: {width: 50, depth: 3, norm: batch, dropout: 0.0}
+    optimizer: {name: radam, lr: 5.0e-4, weight_decay: 0.0}
     optimizer_theta: {name: sgd, lr: 0.5, momentum: 0.0}
     classifier:
-      width: 128
+      width: 50
       depth: 3
-      act: silu
-      epochs: 1
-      patience: 2
+      norm: layer
+      dropout: 0.0
+      epochs: 50
+      patience: 5
       batch_size: 512
-      log_every: 1
-      optimizer: {name: adam, lr: 5.0e-3}
+      log_every: 5
+      optimizer: {name: adam, lr: 5.0e-4}
 
 methods:
   ran:

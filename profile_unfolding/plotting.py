@@ -174,10 +174,13 @@ def plot_truth_comparison(exp: Experiment, bundles: list[ResultBundle], bins: di
 def plot_reco_closure(exp: Experiment, bundles: list[ResultBundle], wgrids: dict,
                       out_dir: Path, split: str = "test", n_bins: int = 50,
                       split_ratio: bool = True, ratio_ylim=(0.7, 1.3),
-                      unprofiled_ylim=None, xlims: Optional[dict] = None) -> None:
+                      unprofiled_ylim=None, xlims: Optional[dict] = None,
+                      sims: Optional[dict] = None) -> None:
     """Reweighted Simulation against the Data at detector level. Profiled
     methods include w at their fitted theta; `wgrids` maps each method label
-    to the w-grid it was fitted with. `xlims` overrides an observable's range."""
+    to the w-grid it was fitted with. `xlims` overrides an observable's range.
+    `sims` maps a method label to the Simulation of its run (default
+    `exp.sim`), for runs with a different `nuisance.sim_prior`."""
     sim_idx = exp.split_idx("sim", split)
     sim = exp.sim[sim_idx]
     data = exp.subset("data", split)
@@ -203,7 +206,10 @@ def plot_reco_closure(exp: Experiment, bundles: list[ResultBundle], wgrids: dict
         _step(ax, edges, h_data, color="black", lw=2.0, label="Data")
         h_sim = _density(sim_values, edges, sim.w)
         _step(ax, edges, h_sim, color="darkorange", lw=1.4, ls="--", label="Simulation")
-        _draw_methods(ax, ratio_axes, edges, sim_values, h_data, bundles, weights_of)
+        for bundle in bundles:
+            own = (sims or {}).get(bundle.label, exp.sim)
+            _draw_methods(ax, ratio_axes, edges, obs(own.x_phys[sim_idx]), h_data,
+                          [bundle], weights_of)
         _step(ratio_axes[False], edges, np.divide(h_sim, h_data, out=np.ones_like(h_sim),
                                                   where=h_data > 0),
               color="darkorange", lw=1.2, ls="--")
@@ -245,8 +251,122 @@ def plot_theta_convergence(exp: Experiment, bundles: list[ResultBundle],
     _save(fig, out_dir, "theta_convergence")
 
 
+def default_w_diagnostic_thetas(exp: Experiment) -> list[float]:
+    """Four values across the search range, with the true value replacing the
+    nearest one."""
+    lo, hi = exp.nuisance.search_range
+    thetas = list(np.linspace(lo, hi, 5)[1:])
+    nearest = int(np.argmin(np.abs(np.asarray(thetas) - exp.nuisance.true_value)))
+    thetas[nearest] = exp.nuisance.true_value
+    return sorted(float(t) for t in thetas)
+
+
+def plot_w_diagnostic(exp: Experiment, wfunc, out_dir: Path, plot_cfg=None,
+                      split: str = "test", n_bins: int = 50,
+                      name: str = "w_diagnostic") -> None:
+    """Detector-level check of the w-function alone: does w(theta_true)
+    reweight the Simulation to the Data at theta_true? One page per theta_true.
+
+    The Data events are simulated at theta_true; the unweighted Simulation is
+    drawn for reference. The two reweighted Simulation curves carry the true
+    truth weights nu*, so `nu* x true response` (every Simulation event
+    simulated at theta_true) differs from the Data only by statistics, and
+    `nu* x w(theta_true)` (`w_on`) differs from it by the error of w. Writes
+    `<name>.pdf` (all pages) and `<name>_theta<value>.png`.
+    """
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    plot_cfg = plot_cfg or {}
+    thetas = plot_cfg.get("w_diagnostic_thetas", None) or default_w_diagnostic_thetas(exp)
+    ratio_ylim = tuple(plot_cfg.get("w_diagnostic_ratio_ylim", (0.8, 1.2)))
+    xlims = {k: tuple(v) for k, v in (plot_cfg.get("reco_xlims", None) or {}).items()}
+
+    sim = exp.sim[exp.split_idx("sim", split)]
+    data = exp.subset("data", split)
+    nu_star = exp.truth_ratio(sim.z_phys) * sim.w
+    nu_star = nu_star / nu_star.mean()
+
+    # one binning for every page, from the Data at the configured true value
+    edges = {}
+    for obs in exp.observables_x:
+        if obs.name in xlims:
+            lo, hi = xlims[obs.name]
+        elif obs.xlims:
+            lo, hi = obs.xlims
+        else:
+            lo, hi = np.quantile(obs(data.x_phys), obs.qlims)
+        edges[obs.name] = np.linspace(lo, hi, n_bins + 1)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n_obs = len(exp.observables_x)
+    with PdfPages(out_dir / f"{name}.pdf") as pdf:
+        for theta in thetas:
+            theta = float(theta)
+            x_data = exp.simulate(data.idx, np.full(len(data), theta))
+            x_true = exp.simulate(sim.idx, np.full(len(sim), theta))
+            w = wfunc.w_on(sim, theta)
+            curves = [
+                (x_true, nu_star, "gray",
+                 r"$\nu^* \times$ true response at $\theta_\mathrm{true}$"),
+                (sim.x_phys, nu_star * w, "tab:blue",
+                 r"$\nu^* \times w(\theta_\mathrm{true})$"),
+            ]
+            data_label = r"Data at $\theta_\mathrm{true}$"
+
+            fig, axes = plt.subplots(
+                2, n_obs, figsize=(7.5 * n_obs, 7), height_ratios=[3, 1],
+                sharex="col", squeeze=False, gridspec_kw={"hspace": 0.06, "wspace": 0.28})
+            for col, obs in enumerate(exp.observables_x):
+                ax, ax_r = axes[0, col], axes[1, col]
+                e = edges[obs.name]
+                centers = 0.5 * (e[:-1] + e[1:])
+                h_data = _density(obs(x_data), e, data.w)
+                err_data = _density_stat(obs(x_data), e, data.w)
+                _step(ax, e, h_data, color="black", lw=2.0, label=data_label)
+                safe = np.where(h_data > 0, h_data, 1.0)
+                ax_r.fill_between(centers, 1 - err_data / safe, 1 + err_data / safe,
+                                  step="mid", color="black", alpha=0.12, lw=0)
+                h_sim = _density(obs(sim.x_phys), e, sim.w)
+                _step(ax, e, h_sim, color="darkorange", lw=1.4, ls="--", label="Simulation")
+                _step(ax_r, e, np.where(h_data > 0, h_sim / safe, 1.0),
+                      color="darkorange", lw=1.2, ls="--")
+                for x_values, weights, color, label in curves:
+                    values = obs(x_values)
+                    h = _density(values, e, weights)
+                    err = _density_stat(values, e, weights)
+                    _step(ax, e, h, color=color, lw=1.5, label=label)
+                    ax.fill_between(centers, h - err, h + err, step="mid",
+                                    color=color, alpha=0.15, lw=0)
+                    ratio = np.where(h_data > 0, h / safe, 1.0)
+                    _step(ax_r, e, ratio, color=color, lw=1.5)
+                    ax_r.fill_between(centers, ratio - err / safe, ratio + err / safe,
+                                      step="mid", color=color, alpha=0.15, lw=0)
+                ax.set_yscale("log")
+                ax.set_xlim(e[0], e[-1])
+                lo_y, hi_y = ax.get_ylim()
+                ax.set_ylim(bottom=lo_y * (lo_y / hi_y) ** 0.3)
+                ax_r.axhline(1.0, color="black", lw=0.8, ls=":")
+                ax_r.set_ylim(*ratio_ylim)
+                ax_r.set_xlabel(obs.label)
+                if col == 0:
+                    ax.set_ylabel("Normalized Density")
+                    ax_r.set_ylabel("Ratio to Data")
+                    ax.legend(loc="lower center")
+            nu = exp.nuisance
+            reference = (r"Simulation $\theta \sim \mathcal{U}[%g, %g]$" % nu.train_range
+                         if nu.sim_prior else rf"Simulation $\theta = {nu.nominal:g}$")
+            fig.suptitle(rf"$\theta_\mathrm{{true}} = {theta:.3g}$ ({reference})", y=0.94)
+            pdf.savefig(fig, bbox_inches="tight")
+            fig.savefig(out_dir / f"{name}_theta{theta:.3f}.png", bbox_inches="tight")
+            plt.close(fig)
+
+
 def plot_all(exp: Experiment, bundles: list[ResultBundle], bins: dict, wgrids: dict,
-             out_dir: Path, plot_cfg, split: str = "test") -> None:
+             out_dir: Path, plot_cfg, split: str = "test",
+             wfuncs: Optional[dict] = None, sims: Optional[dict] = None) -> None:
+    """All figures. `wfuncs` maps a name to each (w-function, its experiment);
+    each gets a `w_diagnostic` (suffixed with the name when there are several),
+    unless `plot.w_diagnostic` is false. `sims` is passed to the reco closure."""
     apply_style(plot_cfg.get("latex", None))
     split_ratio = bool(plot_cfg.get("split_ratio", True))
     plot_truth_comparison(
@@ -259,8 +379,14 @@ def plot_all(exp: Experiment, bundles: list[ResultBundle], bins: dict, wgrids: d
         split_ratio=split_ratio,
         ratio_ylim=tuple(plot_cfg.get("reco_ratio_ylim", (0.7, 1.3))),
         unprofiled_ylim=_maybe_tuple(plot_cfg.get("reco_unprofiled_ylim", None)),
-        xlims={k: tuple(v) for k, v in (plot_cfg.get("reco_xlims", None) or {}).items()})
+        xlims={k: tuple(v) for k, v in (plot_cfg.get("reco_xlims", None) or {}).items()},
+        sims=sims)
     plot_theta_convergence(exp, bundles, out_dir)
+    if wfuncs and plot_cfg.get("w_diagnostic", True):
+        for key, (wfunc, w_exp) in wfuncs.items():
+            plot_w_diagnostic(w_exp, wfunc, out_dir, plot_cfg, split=split, n_bins=n_bins,
+                              name="w_diagnostic" if len(wfuncs) == 1
+                              else f"w_diagnostic_{key}")
 
 
 def _maybe_tuple(value):

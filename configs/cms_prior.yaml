@@ -1,0 +1,133 @@
+# CMS Open Data dijet experiment (all 78 files, 3,414,141 dijets), with the
+# Simulation drawn from the nuisance prior U(train_range), and a single-BCE w
+# relative to it.
+
+run:
+  n_runs: 5
+  seed: 42
+  device: auto
+  eval_split: test
+  n_bins: 50
+  methods: [profile_ran, profile_omnifold, profile_aussie]   # unprofiled: from a nominal run, via plot.py
+
+experiment:
+  name: cms
+  cache_dir: data/cms      # relative to the repository; $PROFILE_UNFOLDING_CMS_DIR overrides
+  n_files: 78
+  pt_lower: 500.0          # generator-level jet pT window [GeV]
+  pt_upper: 1000.0
+  eta: 2.4
+  quality: 2
+  max_events: null
+  mismatch_mode: resample_sim   # Simulation resampled with weight x e^x
+  tilt_scale: 1.0
+  disjoint_pools: false
+  val_frac: 0.1
+  test_frac: 0.3
+  standardize: true       # shift and scale the method-network inputs, fitted on the train split
+  nuisance:
+    name: m
+    nominal: 1.0
+    true_value: 1.7
+    init: 1.0
+    train_range: [1.0, 2.3]   # also the Simulation prior: must contain search_range
+    search_range: [1.0, 2.0]
+    grid_points: 30
+    include_anchors: false
+    sim_prior: true          # Simulation m ~ U(train_range) per event, so w = p_theta / p_prior
+
+wfunction:
+  topology: single_bce
+  standardize: true        # also standardize the w-network inputs; needs experiment.standardize
+  val_frac: 0.5            # fraction of events used for early stopping
+  net: {width: 50, depth: 3, act: silu, norm: layer, dropout: 0.0}
+  ensemble: 10
+  aggregate: median
+  clip_min: 0.0
+  clip_max: 20.0
+  winsorize_pct: 99.0      # Simulation-side w, per theta
+  epochs: 100
+  patience: 10
+  batch_size: 10000
+  optimizer: {lr: 1.0e-3}
+  eval_batch_size: 100000
+
+theta:
+  split: fit
+  penalty_center: null
+  penalty_sigma: 1.0
+
+method_defaults:
+  ran:
+    epochs: 13
+    batch_size: 2048
+    n_critic: 3
+    n_generator: 2
+    gp_lambda: 10.0
+    lambda_mean: 1.0
+    lambda_var: 0.1
+    weight_clamp: 10.0
+    effective_clamp: null
+    eval_every: 1
+    reco_val_bins: 20
+    pretrain_steps: 50
+    pretrain_lr: 1.0e-3
+    theta_warmup_epochs: 1
+    theta_update_every: 1
+    generator: {width: 50, depth: 3, norm: batch, dropout: 0.0, output: log_softplus}
+    critic: {width: 50, depth: 3, norm: layer, dropout: 0.0, spectral_norm: null, clamp: 10.0}
+    optimizer_generator: {name: rmsprop, lr: 2.0e-4}
+    optimizer_critic: {name: rmsprop, lr: 2.0e-4}
+
+  omnifold:
+    iterations: 10
+    weight_clip: 10.0
+    classifier:
+      width: 50
+      depth: 3
+      act: relu
+      epochs: 1
+      patience: 2
+      batch_size: 10000
+      optimizer: {name: adam, lr: 1.0e-3}
+
+  aussie:
+    epochs: 50
+    batch_size: 4096
+    patience: 5
+    log_every: 5
+    theta_mode: gradient
+    theta_warmup_epochs: 1
+    theta_update_every: 1
+    kernel_scale: 1.0
+    kernel_p: 2.0
+    weight_regularizer: bregman
+    lambda_barrier: 1.0e-3
+    weight_clamp: 10.0
+    effective_clamp: 10.0
+    unfolder: {width: 50, depth: 3, norm: batch, dropout: 0.0}
+    optimizer: {name: radam, lr: 5.0e-4, weight_decay: 0.0}
+    optimizer_theta: {name: sgd, lr: 0.5, momentum: 0.0}
+    classifier:
+      width: 50
+      depth: 3
+      norm: layer
+      dropout: 0.0
+      epochs: 50
+      patience: 5
+      batch_size: 512
+      log_every: 5
+      optimizer: {name: adam, lr: 5.0e-4}
+
+methods:
+  ran:
+    epochs: 100
+  profile_ran:
+    critic: {spectral_norm: false}
+
+plot:
+  split_ratio: true
+  truth_ratio_ylim: [0.7, 1.3]
+  truth_unprofiled_ylim: [0.5, 1.5]
+  reco_ratio_ylim: [0.5, 1.5]
+  reco_xlims: {pt_diff_cor: [-150.0, 300.0]}   # Y2 is signed

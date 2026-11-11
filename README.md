@@ -106,7 +106,15 @@ Every run directory contains
     Profiled/Truth and Unprofiled/Truth ratio panels;
   - `reco_closure_<obs>`: the reweighted Simulation against the Data for each
     detector-level observable, with Profiled/Data and Unprofiled/Data panels;
-  - `theta_convergence`: θ during training for the profiled methods.
+  - `theta_convergence`: θ during training for the profiled methods;
+  - `w_diagnostic` (one PDF page and one PNG per θ_true): whether w(θ_true)
+    reweights the Simulation to the Data at θ_true. Each page simulates the Data
+    at its θ_true and compares them with the unweighted Simulation and with the
+    Simulation carrying the true truth weights ν*, folded with the true response
+    at θ_true and with the learned w(θ_true) (`w_on`).
+    Set the θ_true values with `plot.w_diagnostic_thetas` (default: four across
+    the search range, including the configured true value);
+    `plot.w_diagnostic: false` skips it.
 
 The observables are `x_truth`, `y1`, `y2` for the Gaussian and `pt_sum_gen`,
 `pt_sum_cor`, `pt_diff_cor` for CMS. Ratio ranges and the plotted Y2 range are
@@ -134,18 +142,30 @@ python run.py --config configs/gaussian.yaml --methods aussie profile_aussie \
 # a different initial nuisance value for the profiled methods
 python run.py --config configs/gaussian.yaml --set method_defaults.ran.theta_init=1.6 \
     method_defaults.omnifold.theta_init=1.6 method_defaults.aussie.theta_init=1.6
+
+# learn w with one classifier per ensemble member
+python run.py --config configs/cms.yaml --set wfunction.topology=single_bce
+
+# the Simulation drawn per event from the prior m ~ U(train_range)
+# (nuisance.sim_prior), so that w = p(x | z, theta) / p_prior(x | z) stays
+# bounded; single_bce only. The unprofiled methods come from a run at the
+# nominal value with the same seed:
+python run.py --config configs/cms_prior.yaml --out-dir runs/cms_prior
+python run.py --config configs/cms_prior.yaml --set experiment.nuisance.sim_prior=false \
+    --methods ran omnifold aussie --out-dir runs/cms_nominal
+python plot.py runs/cms_nominal runs/cms_prior --out-dir runs/cms_combined
 ```
 
 ## Layout
 
 ```
-configs/            gaussian.yaml, cms.yaml
+configs/            gaussian.yaml, cms.yaml, cms_prior.yaml
 run.py              train, evaluate and plot
 plot.py             re-evaluate and replot saved runs
 download_cms.py     CMS Open Data download and cache
 profile_unfolding/
   data/             experiments (gaussian.py, cms.py) and the shared container
-  wfunctions/       analytic Gaussian w, learned dual-classifier w, theta grid
+  wfunctions/       analytic Gaussian w, learned single- and dual-classifier w, theta grid
   methods/          ran.py, omnifold.py, aussie.py
   theta.py          the shared nuisance estimator
   metrics.py, results.py, plotting.py, nets.py, training.py, config.py

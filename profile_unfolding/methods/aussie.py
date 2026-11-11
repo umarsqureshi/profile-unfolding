@@ -21,18 +21,24 @@ import torch.nn.functional as F
 from profile_unfolding.methods.base import Method, MethodResult, RunContext
 from profile_unfolding.metrics import weight_summary
 from profile_unfolding.nets import build_mlp, make_optimizer
-from profile_unfolding.training import (EarlyStopper, TensorLoader, seed_everything,
-                                        to_tensor, train_module)
+from profile_unfolding.training import (
+    EarlyStopper,
+    TensorLoader,
+    seed_everything,
+    to_tensor,
+    train_module,
+)
 
 
 def _classifier_bce(module: nn.Module, batch) -> torch.Tensor:
     features, labels, weights = batch
     logits = module(features).squeeze(-1)
     loss = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
-    pos = labels > 0.5
+    w_pos = weights * labels
+    w_neg = weights * (1 - labels)
     # each class is normalised separately, so the logit estimates log r
-    loss_pos = (loss[pos] * weights[pos]).sum() / (weights[pos].sum() + 1e-8)
-    loss_neg = (loss[~pos] * weights[~pos]).sum() / (weights[~pos].sum() + 1e-8)
+    loss_pos = (loss * w_pos).sum() / (w_pos.sum() + 1e-8)
+    loss_neg = (loss * w_neg).sum() / (w_neg.sum() + 1e-8)
     return (loss_pos + loss_neg) / 2
 
 
@@ -52,19 +58,38 @@ def get_reco_classifier(ctx: RunContext, cfg, verbose: bool = True) -> nn.Module
         si = exp.split_idx("sim", split)
         di = exp.split_idx("data", split)
         features = torch.cat([x_dat[di], x_sim[si]], dim=0)
-        labels = torch.cat([torch.ones(len(di), device=device),
-                            torch.zeros(len(si), device=device)])
-        weights = torch.cat([
-            to_tensor(data.w[di] / max(data.w[di].mean(), 1e-12), device),
-            to_tensor(sim.w[si] / max(sim.w[si].mean(), 1e-12), device)])
-        return [features, labels, weights]
+        labels = torch.cat(
+            [torch.ones(len(di), device=device), torch.zeros(len(si), device=device)]
+        )
+        weights = torch.cat(
+            [
+                to_tensor(data.w[di] / max(data.w[di].mean(), 1e-12), device),
+                to_tensor(sim.w[si] / max(sim.w[si].mean(), 1e-12), device),
+            ]
+        )
+        tensors = [features, labels, weights]
+        if split == "val":
+            # the val loader does not shuffle, and the loss normalises each
+            # class per batch: mix the classes, else each batch has one class
+            # and its loss is half the BCE
+            perm = np.random.RandomState(ctx.seed).permutation(len(labels))
+            perm = torch.from_numpy(perm).to(device)
+            tensors = [t[perm] for t in tensors]
+        return tensors
 
     module = build_mlp(cfg, sim.dim_x, 1).to(device)
     if verbose:
         n_params = sum(p.numel() for p in module.parameters() if p.requires_grad)
         print(f"    training detector-level classifier ({n_params} parameters)")
-    train_module(module, _classifier_bce, build("train"), build("val"),
-                 cfg=cfg, desc="cls", verbose=verbose)
+    train_module(
+        module,
+        _classifier_bce,
+        build("train"),
+        build("val"),
+        cfg=cfg,
+        desc="cls",
+        verbose=verbose,
+    )
     module.eval()
     ctx.cache[cache_key] = module
     return module
@@ -87,6 +112,7 @@ class AussieMethod(Method):
 
         classifier = get_reco_classifier(ctx, cfg.classifier, verbose=ctx.verbose)
         self._wfunc = ctx.wfunc
+        self._standardization = exp.standardization
         sim = exp.sim
         w_norm = sim.w / max(sim.w.mean(), 1e-12)
         tensors = {}
@@ -111,8 +137,11 @@ class AussieMethod(Method):
 
         unfolder = build_mlp(cfg.unfolder, sim.dim_z, 1).to(device)
         optimizer = make_optimizer(unfolder.parameters(), cfg.optimizer)
-        opt_theta = (make_optimizer([theta_param], cfg.optimizer_theta)
-                     if theta_param is not None else None)
+        opt_theta = (
+            make_optimizer([theta_param], cfg.optimizer_theta)
+            if theta_param is not None
+            else None
+        )
 
         epochs = int(cfg.epochs)
         patience = cfg.get("patience", None)
@@ -120,10 +149,15 @@ class AussieMethod(Method):
         update_every = int(cfg.theta_update_every)
         log_every = int(cfg.get("log_every", 0) or 0)
         keys = ("z", "x", "w", "logw")
-        train_loader = TensorLoader([tensors["train"][k] for k in keys],
-                                    int(cfg.batch_size), shuffle=True, drop_last=True)
-        val_loader = TensorLoader([tensors["val"][k] for k in keys],
-                                  int(cfg.batch_size), shuffle=False)
+        train_loader = TensorLoader(
+            [tensors["train"][k] for k in keys],
+            int(cfg.batch_size),
+            shuffle=True,
+            drop_last=True,
+        )
+        val_loader = TensorLoader(
+            [tensors["val"][k] for k in keys], int(cfg.batch_size), shuffle=False
+        )
         stopper = EarlyStopper(patience=int(patience) if patience else None)
 
         for epoch in range(epochs):
@@ -145,27 +179,41 @@ class AussieMethod(Method):
 
             unfolder.eval()
             with torch.no_grad():
-                val_loss = float(torch.stack([
-                    self._batch_loss(unfolder, classifier, batch, theta_param).detach()
-                    for batch in val_loader]).mean())
+                val_loss = float(
+                    torch.stack(
+                        [
+                            self._batch_loss(
+                                unfolder, classifier, batch, theta_param
+                            ).detach()
+                            for batch in val_loader
+                        ]
+                    ).mean()
+                )
 
             if theta_param is not None:
                 theta = float(theta_param.detach().cpu())
                 theta_history.append(theta)
 
             reset = False
-            if (theta_mode == "grid" and (epoch + 1) >= warmup
-                    and (epoch + 1) % update_every == 0):
+            if (
+                theta_mode == "grid"
+                and (epoch + 1) >= warmup
+                and (epoch + 1) % update_every == 0
+            ):
                 reset = len(theta_history) == 1
                 previous = theta
                 theta = self.profile_theta(ctx)
                 self._set_response(ctx, tensors, theta, device)
                 theta_history.append(theta)
                 if reset:
-                    ctx.log(f"    [epoch {epoch + 1}] first theta update -> "
-                            f"{theta:.4f}; resetting model selection")
+                    ctx.log(
+                        f"    [epoch {epoch + 1}] first theta update -> "
+                        f"{theta:.4f}; resetting model selection"
+                    )
                 elif ctx.verbose and previous != theta:
-                    print(f"    [epoch {epoch + 1}] theta {previous:.4f} -> {theta:.4f}")
+                    print(
+                        f"    [epoch {epoch + 1}] theta {previous:.4f} -> {theta:.4f}"
+                    )
 
             if reset:
                 # the objective just changed: restart early stopping
@@ -174,13 +222,21 @@ class AussieMethod(Method):
             else:
                 stop = stopper.step(val_loss, unfolder, epoch)
 
-            if ctx.verbose and log_every and ((epoch + 1) % log_every == 0 or epoch == 0):
-                msg = (f"    [epoch {epoch + 1:4d}/{epochs}] "
-                       f"train={train_loss:+.6f} val={val_loss:+.6f}")
+            if (
+                ctx.verbose
+                and log_every
+                and ((epoch + 1) % log_every == 0 or epoch == 0)
+            ):
+                msg = (
+                    f"    [epoch {epoch + 1:4d}/{epochs}] "
+                    f"train={train_loss:+.6f} val={val_loss:+.6f}"
+                )
                 print(msg + (f" theta={theta:.3f}" if self.profile else ""))
             if stop:
-                ctx.log(f"    early stop at epoch {epoch + 1} "
-                        f"(best epoch {stopper.best_epoch + 1})")
+                ctx.log(
+                    f"    early stop at epoch {epoch + 1} "
+                    f"(best epoch {stopper.best_epoch + 1})"
+                )
                 break
 
         stopper.restore(unfolder)
@@ -192,10 +248,12 @@ class AussieMethod(Method):
             theta=theta if self.profile else None,
             theta_history=theta_history,
             seconds=time.time() - start,
-            diagnostics={"theta_mode": theta_mode,
-                         "best_val_loss": stopper.best_loss,
-                         "best_epoch": stopper.best_epoch + 1,
-                         **weight_summary(np.exp(logw))},
+            diagnostics={
+                "theta_mode": theta_mode,
+                "best_val_loss": stopper.best_loss,
+                "best_epoch": stopper.best_epoch + 1,
+                **weight_summary(np.exp(logw)),
+            },
         )
 
     def _set_response(self, ctx, tensors, theta: float, device) -> None:
@@ -210,7 +268,15 @@ class AussieMethod(Method):
         if self.profile:
             if theta_param is not None:
                 m_alt = theta_param.expand(len(z)).unsqueeze(-1)
-                lw_total = lw_z + self._wfunc.logw_torch(z, x, m_alt).squeeze(-1)
+                # the w-function takes physical units
+                z_phys, x_phys = (
+                    (z, x)
+                    if self._standardization is None
+                    else self._standardization.reverse(z, x)
+                )
+                lw_total = lw_z + self._wfunc.logw_torch(z_phys, x_phys, m_alt).squeeze(
+                    -1
+                )
             else:
                 lw_total = lw_z + logw_resp
             lw_total = _clamp_logw(lw_total, self.cfg.get("effective_clamp"))
@@ -234,7 +300,7 @@ class AussieMethod(Method):
         residual = (1 - (lw_z - lw_x).exp()) * w
         dist = torch.cdist(x, x, p=float(self.cfg.get("kernel_p", 2.0)))
         scale = self._kernel_bandwidth(dist)
-        kernel = torch.exp(-0.5 * dist.pow(2) / scale ** 2)
+        kernel = torch.exp(-0.5 * dist.pow(2) / scale**2)
         kernel.diagonal().zero_()
         n = len(x)
         return residual @ kernel @ residual / (n * (n - 1))

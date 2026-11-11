@@ -66,7 +66,8 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> GaussianExperiment:
         true_value=float(nu.true_value), init=float(nu.init),
         train_range=tuple(nu.train_range), search_range=tuple(nu.search_range),
         grid_points=int(nu.grid_points),
-        include_anchors=bool(nu.get("include_anchors", True)))
+        include_anchors=bool(nu.get("include_anchors", True)),
+        sim_prior=bool(nu.get("sim_prior", False)))
 
     n = int(cfg.n_events)
     mc_mean = float(cfg.mc_mean)
