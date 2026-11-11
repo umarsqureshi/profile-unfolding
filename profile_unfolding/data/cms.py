@@ -227,7 +227,8 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> CMSJetsExperiment:
         true_value=float(nu.true_value), init=float(nu.init),
         train_range=tuple(nu.train_range), search_range=tuple(nu.search_range),
         grid_points=int(nu.grid_points),
-        include_anchors=bool(nu.get("include_anchors", False)))
+        include_anchors=bool(nu.get("include_anchors", False)),
+        sim_prior=bool(nu.get("sim_prior", False)))
     jet_gen, jet_rec = load_jets(
         cache_dir=cfg.get("cache_dir", None), n_files=int(cfg.n_files),
         pt_lower=float(cfg.pt_lower), pt_upper=float(cfg.pt_upper),

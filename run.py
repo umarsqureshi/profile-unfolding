@@ -133,7 +133,7 @@ def main(argv=None) -> int:
         print("\n>>> plotting")
         wgrids = {b.label: wgrid for b in ordered if b.profile}
         plotting.plot_all(exp, ordered, bins, wgrids, out_dir, cfg.get("plot", {}),
-                          split=split)
+                          split=split, wfuncs={"w": (wfunc, exp)} if wfunc is not None else None)
     print(f"\noutputs written to {out_dir}/")
     return 0
 
