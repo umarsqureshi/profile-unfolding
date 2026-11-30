@@ -34,6 +34,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--methods", nargs="+", default=None,
                    help=f"subset of {', '.join(METHODS)} (default: from the config)")
     p.add_argument("--runs", type=int, default=None, help="independent runs per method")
+    p.add_argument("--first-run", type=int, default=None,
+                   help="index of the first run (seed + 1000 * index), to split the runs "
+                        "over several jobs; plot.py merges the run directories")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device", default=None, help="auto, cpu, cuda, cuda:1, ...")
     p.add_argument("--out-dir", default=None, help="default: runs/<config name>")
@@ -54,7 +57,8 @@ def resolve_device(spec) -> torch.device:
 def main(argv=None) -> int:
     args = parse_args(argv)
     cfg = load_config(args.config, args.overrides)
-    for path, value in (("run.n_runs", args.runs), ("run.seed", args.seed),
+    for path, value in (("run.n_runs", args.runs), ("run.first_run", args.first_run),
+                        ("run.seed", args.seed),
                         ("run.device", args.device), ("wfunction.load", args.load_w),
                         ("run.methods", args.methods)):
         if value is not None:
@@ -64,6 +68,7 @@ def main(argv=None) -> int:
     device = resolve_device(cfg.run.get("device", "auto"))
     seed = int(cfg.run.seed)
     n_runs = int(cfg.run.n_runs)
+    first_run = int(cfg.run.get("first_run", 0) or 0)
     split = cfg.run.eval_split
     method_keys = list(cfg.run.methods)
     out_dir = Path(args.out_dir or Path("runs") / Path(args.config).stem)
@@ -100,14 +105,15 @@ def main(argv=None) -> int:
 
     bundles = {key: ResultBundle.for_method(key) for key in method_keys}
     t_start = time.time()
-    for run_index in range(n_runs):
-        print(f"\n{'=' * 70}\n>>> run {run_index + 1}/{n_runs}\n{'=' * 70}")
+    last_run = first_run + n_runs
+    for run_index in range(first_run, last_run):
+        print(f"\n{'=' * 70}\n>>> run {run_index + 1}/{last_run}\n{'=' * 70}")
         ctx = RunContext(exp=exp, device=device, seed=seed + 1000 * run_index,
                          run_index=run_index, wfunc=wfunc, wgrid=wgrid,
                          profiler=profiler, verbose=verbose)
         for key in method_keys:
             method = build_method(key, cfg)
-            print(f"\n--- {method.label} (run {run_index + 1}/{n_runs}) ---")
+            print(f"\n--- {method.label} (run {run_index + 1}/{last_run}) ---")
             result = method.fit(ctx)
             bundles[key].runs.append(result)
             msg = f"    done in {result.seconds:.1f}s"
@@ -124,16 +130,31 @@ def main(argv=None) -> int:
     print(table)
     (out_dir / "summary.txt").write_text(table + "\n")
     results.write_csv(ordered, out_dir / "summary.csv")
+
+    wgrids = {b.label: wgrid for b in ordered if b.profile}
+    reco_bins = results.reco_bins(exp, split, int(cfg.run.n_bins),
+                                  results.reco_xlims(cfg.get("plot", {})))
+    for bundle in ordered:
+        results.evaluate_reco(bundle, exp, split, reco_bins, wgrids.get(bundle.label))
+    reco_baseline = results.reco_baseline(exp, split, reco_bins)
+    reco_floor = results.reco_statistical_floor(exp, split, reco_bins)
+    reco_table = results.reco_summary_table(ordered, exp, reco_baseline, reco_floor)
+    print(reco_table)
+    (out_dir / "summary_reco.txt").write_text(reco_table + "\n")
+    results.write_reco_csv(ordered, exp, reco_baseline, reco_floor,
+                           out_dir / "summary_reco.csv")
+
     results.write_json(ordered, exp, out_dir / "results.json",
                        extra={"baseline": baseline, "statistical_floor": floor,
+                              "reco_baseline": reco_baseline,
+                              "reco_statistical_floor": reco_floor,
                               "config": cfg.to_dict()})
     results.save_weights(ordered, out_dir / "weights.pkl")
 
     if not args.no_plots:
         print("\n>>> plotting")
-        wgrids = {b.label: wgrid for b in ordered if b.profile}
         plotting.plot_all(exp, ordered, bins, wgrids, out_dir, cfg.get("plot", {}),
-                          split=split)
+                          split=split, wfuncs={"w": (wfunc, exp)} if wfunc is not None else None)
     print(f"\noutputs written to {out_dir}/")
     return 0
 

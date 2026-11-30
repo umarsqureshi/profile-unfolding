@@ -13,7 +13,7 @@ import numpy as np
 from profile_unfolding.data import Experiment
 from profile_unfolding.methods import METHODS
 from profile_unfolding.methods.base import MethodResult
-from profile_unfolding.metrics import aggregate, evaluate_truth, weight_summary
+from profile_unfolding.metrics import aggregate, evaluate_truth, vlc_divergence, weight_summary
 
 
 @dataclass
@@ -27,6 +27,9 @@ class ResultBundle:
     runs: list[MethodResult] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
     per_run: dict = field(default_factory=dict)
+    #: detector-level VLC against the Data, per detector observable
+    reco_metrics: dict = field(default_factory=dict)
+    reco_per_run: dict = field(default_factory=dict)
 
     @classmethod
     def for_method(cls, key: str) -> "ResultBundle":
@@ -112,6 +115,132 @@ def statistical_floor(exp: Experiment, split: str, bins: dict,
     return out
 
 
+def reco_xlims(plot_cfg) -> dict:
+    """`plot.reco_xlims` as {observable: (lo, hi)}."""
+    return {k: tuple(v) for k, v in (plot_cfg.get("reco_xlims", None) or {}).items()}
+
+
+def reco_bins(exp: Experiment, split: str, n_bins: int,
+              xlims: Optional[dict] = None) -> dict:
+    """One binning per detector observable, the one the reco closure plots use:
+    `xlims` (plot.reco_xlims), else the observable's own range, else quantiles."""
+    sim = exp.subset("sim", split)
+    data = exp.subset("data", split)
+    bins = {}
+    for obs in exp.observables_x:
+        if xlims and obs.name in xlims:
+            lo, hi = xlims[obs.name]
+        elif obs.xlims:
+            lo, hi = obs.xlims
+        else:
+            lo, hi = np.quantile(np.concatenate([obs(data.x_phys), obs(sim.x_phys)]),
+                                 obs.qlims)
+        bins[obs.name] = np.linspace(lo, hi, n_bins + 1)
+    return bins
+
+
+def reco_weights(bundle: ResultBundle, run: MethodResult, exp: Experiment,
+                 sim_idx: np.ndarray, wgrid=None) -> np.ndarray:
+    """Detector-level weights of one run on the Simulation events `sim_idx`:
+    nu, times w at the fitted theta for a profiled method."""
+    weights = run.normalised_weights(sim_idx) * exp.sim.w[sim_idx]
+    if bundle.profile and run.theta is not None and wgrid is not None:
+        weights = weights * wgrid.sim_at(run.theta)[sim_idx]
+    return weights
+
+
+def evaluate_reco(bundle: ResultBundle, exp: Experiment, split: str, bins: dict,
+                  wgrid=None, sim=None) -> ResultBundle:
+    """VLC between the reweighted Simulation and the Data for every detector
+    observable, with the binning of the reco closure plots. `sim` is the
+    Simulation of the method's own run (default `exp.sim`)."""
+    sim_idx = exp.split_idx("sim", split)
+    own = (exp.sim if sim is None else sim)[sim_idx]
+    data = exp.subset("data", split)
+    per_run: dict[str, dict[str, list[float]]] = {}
+    for run in bundle.runs:
+        weights = reco_weights(bundle, run, exp, sim_idx, wgrid)
+        for obs in exp.observables_x:
+            vlc = vlc_divergence(obs(data.x_phys), obs(own.x_phys), weights_p=data.w,
+                                 weights_q=weights, bins=bins[obs.name])
+            per_run.setdefault(obs.name, {}).setdefault("vlc", []).append(vlc)
+    bundle.reco_per_run = per_run
+    bundle.reco_metrics = {obs_name: {name: aggregate(values) for name, values in m.items()}
+                           for obs_name, m in per_run.items()}
+    return bundle
+
+
+def reco_baseline(exp: Experiment, split: str, bins: dict) -> dict:
+    """Detector-level VLC of the unweighted Simulation."""
+    sim = exp.subset("sim", split)
+    data = exp.subset("data", split)
+    return {obs.name: {"vlc": vlc_divergence(obs(data.x_phys), obs(sim.x_phys),
+                                             weights_p=data.w, weights_q=sim.w,
+                                             bins=bins[obs.name])}
+            for obs in exp.observables_x}
+
+
+def reco_statistical_floor(exp: Experiment, split: str, bins: dict,
+                           n_trials: int = 100, seed: int = 0) -> dict:
+    """Detector-level VLC from finite statistics alone: two random halves of the
+    Data compared with each other (variance halved for full samples)."""
+    data = exp.subset("data", split)
+    rng = np.random.default_rng(seed)
+    out = {}
+    for obs in exp.observables_x:
+        values, weights = obs(data.x_phys), data.w
+        n = len(values)
+        vlc = []
+        for _ in range(n_trials):
+            perm = rng.permutation(n)
+            a, b = perm[: n // 2], perm[n // 2:]
+            vlc.append(vlc_divergence(values[a], values[b], weights_p=weights[a],
+                                      weights_q=weights[b], bins=bins[obs.name]))
+        out[obs.name] = {"vlc": float(np.mean(vlc)) / 2}
+    return out
+
+
+def reco_summary_table(bundles: list[ResultBundle], exp: Experiment,
+                       baseline: dict, floor: dict) -> str:
+    """Mean +- standard error over runs of the detector-level VLC, one column per
+    reco closure plot."""
+    names = [obs.name for obs in exp.observables_x]
+    header = f"{'method':<22}" + "".join(f"{name + ' VLC x1e3':>26}" for name in names)
+    lines = ["", "Detector level: reweighted Simulation vs Data, binned as in the "
+                 "reco closure plots",
+             "-" * len(header), header, "-" * len(header)]
+    lines.append(f"{'statistical floor':<22}"
+                 + "".join(f"{floor[n]['vlc'] * 1e3:>26.3f}" for n in names))
+    lines.append(f"{'no reweighting':<22}"
+                 + "".join(f"{baseline[n]['vlc'] * 1e3:>26.3f}" for n in names))
+    for bundle in bundles:
+        m = bundle.reco_metrics
+        if not m:
+            continue
+        lines.append(f"{bundle.label:<22}" + "".join(
+            f"{m[n]['vlc']['mean'] * 1e3:>16.3f} +-{m[n]['vlc']['stderr'] * 1e3:>8.3f}"
+            for n in names))
+    lines.append("-" * len(header))
+    return "\n".join(lines)
+
+
+def write_reco_csv(bundles: list[ResultBundle], exp: Experiment, baseline: dict,
+                   floor: dict, path: Path) -> None:
+    columns = ["method", "profile", "observable", "n_runs", "vlc_mean", "vlc_std",
+               "vlc_stderr", "vlc_per_run"]
+    rows = [",".join(columns)]
+    for obs in exp.observables_x:
+        rows.append(f"statistical_floor,,{obs.name},,{floor[obs.name]['vlc']},,,")
+        rows.append(f"no_reweighting,,{obs.name},,{baseline[obs.name]['vlc']},,,")
+    for bundle in bundles:
+        for obs_name, m in bundle.reco_metrics.items():
+            per_run = ";".join(str(v) for v in bundle.reco_per_run[obs_name]["vlc"])
+            rows.append(",".join(str(v) for v in [
+                bundle.key, int(bundle.profile), obs_name, m["vlc"]["n"],
+                m["vlc"]["mean"], m["vlc"]["std"], m["vlc"]["stderr"], per_run]))
+    path.write_text("\n".join(rows) + "\n")
+
+
 def summary_table(bundles: list[ResultBundle], exp: Experiment,
                   baseline: dict, floor: dict) -> str:
     """Mean +- standard error over runs of the truth-level metrics."""
@@ -172,6 +301,8 @@ def write_json(bundles: list[ResultBundle], exp: Experiment, path: Path,
                      "search_range": list(exp.nuisance.search_range)},
         "methods": {b.key: {"label": b.label, "profile": b.profile,
                             "metrics": b.metrics, "per_run": b.per_run,
+                            "reco_metrics": b.reco_metrics,
+                            "reco_per_run": b.reco_per_run,
                             "theta": b.theta_aggregate(), "theta_per_run": b.thetas,
                             "theta_history": [r.theta_history for r in b.runs],
                             "seconds": b.seconds(),

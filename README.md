@@ -61,19 +61,38 @@ python run.py --config configs/cms.yaml --runs 1 --set experiment.n_files=1
 
 ```bash
 python run.py --config configs/gaussian.yaml     # writes runs/gaussian/
-python run.py --config configs/cms.yaml          # writes runs/cms/
 ```
 
-Each command builds the experiment and the w-function, trains every method for
+The command builds the experiment and the w-function, trains every method for
 5 independent runs (seeds 42, 1042, ...), evaluates them on the test split and
-makes the plots. For CMS, the w-function (10 pairs of classifiers) is trained
-first, in about 10 minutes on a GPU, and saved as `w_function.pt`.
+makes the plots.
+
+For CMS, the profiled methods use a Simulation whose m is drawn per event from
+the prior U(1.0, 2.3), so that the learned w = p(x | z, θ) / p_prior(x | z)
+stays bounded over the search range; the unprofiled methods use the nominal
+Simulation (m = 1). They are run separately, with the same seeds, and combined:
+
+```bash
+python run.py --config configs/cms.yaml --out-dir runs/cms_profiled
+python run.py --config configs/cms.yaml --set experiment.nuisance.sim_prior=false \
+    --methods ran omnifold aussie --out-dir runs/cms_nominal
+python plot.py runs/cms_nominal runs/cms_profiled --out-dir runs/cms \
+    --methods ran profile_ran omnifold profile_omnifold aussie profile_aussie
+```
+
+The first command trains the w-function (10 classifiers, each separating
+detector events at response θ from the Simulation, on the same truth events) in
+about 15 minutes on a GPU and saves it as `w_function.pt`, then runs Profile
+RAN, Profile OmniFold and Profile AUSSIE (about 75 minutes for 5 runs). In the
+second, RAN takes about 2 hours per run on a GPU; OmniFold and AUSSIE together
+take about 20 minutes.
 
 Useful options:
 
 ```
 --methods ran profile_ran ...   run a subset of the methods
 --runs N                        independent runs per method
+--first-run K                   start at run K (seed 42 + 1000 K), to split the runs over jobs
 --load-w PATH                   reuse a saved w-function
 --out-dir DIR                   output directory (default runs/<config name>)
 --set key.path=value ...        override any config value
@@ -82,13 +101,20 @@ Useful options:
 The methods can be run as separate jobs and combined afterwards. Each method
 seeds itself, so the result does not depend on what else runs in the same
 job. The one exception is the AUSSIE pair, which shares one classifier per run:
-keep `aussie` and `profile_aussie` in the same job. For CMS:
+keep `aussie` and `profile_aussie` in the same job (for CMS they are not paired,
+since they use different Simulations). The runs of one method can also be split
+over jobs, and plot.py merges them in run order; for example, the CMS RAN with
+one run per job:
 
 ```bash
-python run.py --config configs/cms.yaml --methods ran --out-dir runs/cms_ran
-python run.py --config configs/cms.yaml --out-dir runs/cms_rest \
-    --methods profile_ran omnifold profile_omnifold aussie profile_aussie
-python plot.py runs/cms_ran runs/cms_rest --out-dir runs/cms
+for k in 0 1 2 3 4; do
+  python run.py --config configs/cms.yaml --set experiment.nuisance.sim_prior=false \
+      --methods ran --runs 1 --first-run $k --out-dir runs/cms_ran_r$k
+done
+python run.py --config configs/cms.yaml --set experiment.nuisance.sim_prior=false \
+    --methods omnifold aussie --out-dir runs/cms_nominal_rest
+python plot.py runs/cms_ran_r{0,1,2,3,4} runs/cms_nominal_rest runs/cms_profiled --out-dir runs/cms \
+    --methods ran profile_ran omnifold profile_omnifold aussie profile_aussie
 ```
 
 ## Outputs and plots
@@ -98,34 +124,57 @@ Every run directory contains
 - `summary.txt`, `summary.csv`: test-split VLC divergence (×10³), χ²/bin, W1,
   effective sample size and fitted θ for each method, as mean ± standard error
   over the runs, next to the statistical floor and the unweighted Simulation;
+- `summary_reco.txt`, `summary_reco.csv`: the detector-level VLC divergence
+  between the reweighted Simulation and the Data for each detector-level
+  observable, binned as in the `reco_closure` figures;
 - `results.json`: the same per run, plus the θ trajectories and the config;
 - `weights.pkl`: the particle-level weights of every run; `w_function.pt`;
 - the figures, as PDF and PNG, all normalized densities. Bands combine the
   spread over runs and the statistical uncertainty:
   - `truth_comparison_<obs>`: unfolded particle-level spectra, with
-    Profiled/Truth and Unprofiled/Truth ratio panels;
+    Profiled/Truth and Unprofiled/Truth ratio panels; the plotted histograms
+    are also saved as `truth_comparison_<obs>.npz` (by plot.py);
   - `reco_closure_<obs>`: the reweighted Simulation against the Data for each
     detector-level observable, with Profiled/Data and Unprofiled/Data panels;
-  - `theta_convergence`: θ during training for the profiled methods.
+  - `theta_convergence`: θ during training for the profiled methods;
+  - `w_diagnostic` (one PDF page and one PNG per θ_true): whether w(θ_true)
+    reweights the Simulation to the Data at θ_true. Each page simulates the Data
+    at its θ_true and compares them with the unweighted Simulation and with the
+    Simulation carrying the true truth weights ν*, folded with the true response
+    at θ_true and with the learned w(θ_true) (`w_on`).
+    Set the θ_true values with `plot.w_diagnostic_thetas` (default: four across
+    the search range, including the configured true value);
+    `plot.w_diagnostic: false` skips it.
 
 The observables are `x_truth`, `y1`, `y2` for the Gaussian and `pt_sum_gen`,
-`pt_sum_cor`, `pt_diff_cor` for CMS. Ratio ranges and the plotted Y2 range are
-set in the `plot:` block of each config.
+`pt_sum_cor`, `pt_diff_cor` for CMS. Ratio ranges, the plotted Y2 range
+(`plot.reco_xlims`, which also sets the detector-level binning) and the plotted
+range of the truth observable (`plot.truth_xlims`, axis only) are set in the
+`plot:` block of each config.
 
 To remake the summary and plots from saved runs without retraining:
 
 ```bash
 python plot.py runs/gaussian
+# another plotted range; plot.* keys only, the metrics follow the run settings
+python plot.py runs/cms_nominal runs/cms_profiled --out-dir runs/cms_zoom \
+    --set "plot.truth_xlims.pt_sum_gen=[null,1.8]"
 ```
 
 ## Variations
 
 ```bash
-# CMS at another true nuisance value
-python run.py --config configs/cms.yaml --set experiment.nuisance.true_value=1.3
-# below 1, extend the search grid at the same spacing
+# CMS at another true nuisance value on the grid (spacing 1/30); the w-function
+# is learned on the Simulation alone, so it can be reused
+python run.py --config configs/cms.yaml --set experiment.nuisance.true_value=1.3 \
+    --load-w runs/cms_profiled/w_function.pt --out-dir runs/cms_profiled_1.3
+python run.py --config configs/cms.yaml --methods ran omnifold aussie \
+    --set experiment.nuisance.true_value=1.3 experiment.nuisance.sim_prior=false \
+    --out-dir runs/cms_nominal_1.3
+# below 1, extend the prior and the search grid at the same spacing (w is retrained)
 python run.py --config configs/cms.yaml --set experiment.nuisance.true_value=0.8 \
-    'experiment.nuisance.search_range=[0.5172413793103448,2.0]' experiment.nuisance.grid_points=44
+    'experiment.nuisance.train_range=[0.5,2.3]' 'experiment.nuisance.search_range=[0.5,2.0]' \
+    experiment.nuisance.grid_points=46
 
 # Profile AUSSIE with theta trained by gradient descent instead of the grid
 python run.py --config configs/gaussian.yaml --methods aussie profile_aussie \
@@ -145,7 +194,7 @@ plot.py             re-evaluate and replot saved runs
 download_cms.py     CMS Open Data download and cache
 profile_unfolding/
   data/             experiments (gaussian.py, cms.py) and the shared container
-  wfunctions/       analytic Gaussian w, learned dual-classifier w, theta grid
+  wfunctions/       analytic Gaussian w, learned single- and dual-classifier w, theta grid
   methods/          ran.py, omnifold.py, aussie.py
   theta.py          the shared nuisance estimator
   metrics.py, results.py, plotting.py, nets.py, training.py, config.py

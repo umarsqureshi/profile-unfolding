@@ -60,7 +60,15 @@ def build_w_grid(wfunc, exp: Experiment, thetas: np.ndarray,
     return grid
 
 
+def _check_sim_prior(cfg, exp: Experiment) -> None:
+    """Only `single_bce` learns w relative to a Simulation drawn from the prior."""
+    if exp.nuisance.sim_prior and cfg.topology != "single_bce":
+        raise ValueError(f"wfunction.topology '{cfg.topology}' needs the Simulation "
+                         "at the nominal value, not nuisance.sim_prior")
+
+
 def load_wfunction(cfg, path: str, exp: Experiment, device: torch.device):
+    _check_sim_prior(cfg, exp)
     if cfg.topology == "analytic_gaussian":
         from profile_unfolding.wfunctions.analytic import GaussianWFunction
         return GaussianWFunction.load(path)
@@ -69,12 +77,19 @@ def load_wfunction(cfg, path: str, exp: Experiment, device: torch.device):
         return DualBCEWFunction.load(
             path, exp, aggregate=cfg.get("aggregate", None),
             eval_batch_size=int(cfg.get("eval_batch_size", 100_000)), device=device)
+    if cfg.topology == "single_bce":
+        from profile_unfolding.wfunctions.single_bce import SingleBCEWFunction
+        return SingleBCEWFunction.load(
+            path, exp, aggregate=cfg.get("aggregate", None),
+            eval_batch_size=int(cfg.get("eval_batch_size", 100_000)), device=device,
+            clip_max=cfg.get("clip_max", None), clip_min=cfg.get("clip_min", None))
     raise ValueError(f"Unknown wfunction.topology '{cfg.topology}'")
 
 
 def make_wfunction(cfg, exp: Experiment, device: torch.device, seed: int,
                    verbose: bool = True):
-    """The closed-form w (Gaussian) or a freshly trained dual-BCE w (CMS)."""
+    """The closed-form w (Gaussian) or a freshly trained single- or dual-BCE w."""
+    _check_sim_prior(cfg, exp)
     if cfg.topology == "analytic_gaussian":
         from profile_unfolding.wfunctions.analytic import GaussianWFunction
         return GaussianWFunction(nominal=float(exp.nuisance.nominal),
@@ -85,4 +100,8 @@ def make_wfunction(cfg, exp: Experiment, device: torch.device, seed: int,
         from profile_unfolding.wfunctions.dual_bce import train_dual_w_function
         return train_dual_w_function(exp, cfg, device=device, seed=seed,
                                      verbose=verbose)
+    if cfg.topology == "single_bce":
+        from profile_unfolding.wfunctions.single_bce import train_single_w_function
+        return train_single_w_function(exp, cfg, device=device, seed=seed,
+                                       verbose=verbose)
     raise ValueError(f"Unknown wfunction.topology '{cfg.topology}'")

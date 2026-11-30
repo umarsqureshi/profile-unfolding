@@ -4,8 +4,10 @@
     detector  Y1 = pT_cor,1 + pT_cor,2,  Y2 = pT_cor,1 - pT_cor,2
     response  pT_cor = pT_gen + m (pT_rec - pT_gen)
 
-The two jets are the two hardest at generator level, ordered by generator pT,
-so the event selection and X do not depend on m and Y2 is signed.
+The two jets are the two hardest at generator level, so the event selection
+and X do not depend on m. With `jet_order: gen` they are ordered by generator
+pT and Y2 is signed; with `jet_order: reco` jet 1 is the leading jet in
+pT_cor at the given m, so Y2 >= 0.
 """
 
 from __future__ import annotations
@@ -34,6 +36,44 @@ def resolve_cache_dir(cache_dir: Optional[str] = None) -> str:
     return os.path.normpath(path)
 
 
+def _like(values, constant):
+    """`constant` as an array or tensor of the same type as `values`."""
+    if isinstance(values, np.ndarray):
+        return np.asarray(constant, dtype=values.dtype)
+    return values.new_tensor(constant)
+
+
+@dataclass(frozen=True)
+class Standardization:
+    """Per-feature shift and scale mapping physical features to network inputs.
+    The maps accept numpy arrays or torch tensors."""
+
+    shift_z: np.ndarray
+    scale_z: np.ndarray
+    shift_x: np.ndarray
+    scale_x: np.ndarray
+
+    def __post_init__(self):
+        if not (np.all(np.asarray(self.scale_z) > 0)
+                and np.all(np.asarray(self.scale_x) > 0)):
+            raise ValueError("Standardization scales must be positive, got "
+                             f"z={self.scale_z}, x={self.scale_x}")
+
+    def forward(self, z, x):
+        return ((z - _like(z, self.shift_z)) / _like(z, self.scale_z),
+                (x - _like(x, self.shift_x)) / _like(x, self.scale_x))
+
+    def reverse(self, z, x):
+        return (z * _like(z, self.scale_z) + _like(z, self.shift_z),
+                x * _like(x, self.scale_x) + _like(x, self.shift_x))
+
+
+def _weighted_moments(values: np.ndarray, weights: np.ndarray):
+    """Per-feature weighted mean and standard deviation."""
+    mean = np.average(values, axis=0, weights=weights)
+    return mean, np.sqrt(np.average((values - mean) ** 2, axis=0, weights=weights))
+
+
 @dataclass
 class CMSJetsExperiment(Experiment):
     """`jet_gen` / `jet_rec` hold every jet of every event (NaN-padded)."""
@@ -41,6 +81,8 @@ class CMSJetsExperiment(Experiment):
     jet_gen: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))
     jet_rec: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))
     tilt_scale: float = 1.0
+    #: which pT labels jet 1 and jet 2 in Y2: "gen" or "reco" (pT_cor)
+    jet_order: str = "gen"
 
     @property
     def n_events(self) -> int:
@@ -65,11 +107,42 @@ class CMSJetsExperiment(Experiment):
         gen, rec = self.pair(idx)
         m_col = np.asarray(m, dtype=np.float64).reshape(-1, 1)
         cor = gen + m_col * (rec - gen)
-        return np.column_stack([cor.sum(axis=1), cor[:, 0] - cor[:, 1]])
+        diff = cor[:, 0] - cor[:, 1]
+        if self.jet_order == "reco":
+            diff = np.abs(diff)
+        return np.column_stack([cor.sum(axis=1), diff])
 
     def mismatch_weight(self, z_phys: np.ndarray) -> np.ndarray:
         z = np.asarray(z_phys, dtype=np.float64).reshape(-1) / self.tilt_scale
         return z * np.exp(z)
+
+    def standardize(self) -> None:
+        """Fit the weighted mean and std on the train splits and rewrite the
+        network inputs. `x` is fitted on the Data; `z` on the Simulation, since
+        particle-level Data is not observable. `*_phys` stay in physical units."""
+        sim_train, data_train = self.subset("sim", "train"), self.subset("data", "train")
+        shift_z, scale_z = _weighted_moments(sim_train.z_phys, sim_train.w)
+        shift_x, scale_x = _weighted_moments(data_train.x_phys, data_train.w)
+        self.standardization = Standardization(shift_z, scale_z, shift_x, scale_x)
+        for sample in (self.sim, self.data):
+            z, x = self.standardization.forward(sample.z_phys, sample.x_phys)
+            sample.z, sample.x = z.astype(np.float32), x.astype(np.float32)
+
+    def describe(self) -> str:
+        text = super().describe()
+        if self.standardization is None:
+            return text
+        s = self.standardization
+        sim_train, data_train = self.subset("sim", "train"), self.subset("data", "train")
+        z_mean, z_std = _weighted_moments(sim_train.z, sim_train.w)
+        x_mean, x_std = _weighted_moments(data_train.x, data_train.w)
+        return "\n".join([
+            text,
+            f"  standardization: z shift={s.shift_z} scale={s.scale_z} "
+            f"(Simulation train), x shift={s.shift_x} scale={s.scale_x} (Data train)",
+            f"  standardized train inputs: z mean={z_mean} std={z_std}, "
+            f"x mean={x_mean} std={x_std}",
+        ])
 
 
 def _observables():
@@ -161,7 +234,8 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> CMSJetsExperiment:
         true_value=float(nu.true_value), init=float(nu.init),
         train_range=tuple(nu.train_range), search_range=tuple(nu.search_range),
         grid_points=int(nu.grid_points),
-        include_anchors=bool(nu.get("include_anchors", False)))
+        include_anchors=bool(nu.get("include_anchors", False)),
+        sim_prior=bool(nu.get("sim_prior", False)))
     jet_gen, jet_rec = load_jets(
         cache_dir=cfg.get("cache_dir", None), n_files=int(cfg.n_files),
         pt_lower=float(cfg.pt_lower), pt_upper=float(cfg.pt_upper),
@@ -171,12 +245,15 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> CMSJetsExperiment:
         jet_gen = jet_gen[: int(max_events)]
         jet_rec = jet_rec[: int(max_events)]
 
+    jet_order = str(cfg.get("jet_order", "gen"))
+    if jet_order not in ("gen", "reco"):
+        raise ValueError(f"experiment.jet_order must be 'gen' or 'reco', got '{jet_order}'")
     obs_z, obs_x = _observables()
     exp = CMSJetsExperiment(
         name="cms", nuisance=nuisance, observables_z=obs_z,
         observables_x=obs_x, jet_gen=jet_gen, jet_rec=jet_rec,
-        tilt_scale=float(cfg.get("tilt_scale", 1.0)))
-    return exp.build(
+        tilt_scale=float(cfg.get("tilt_scale", 1.0)), jet_order=jet_order)
+    exp.build(
         mismatch_mode=str(cfg.mismatch_mode),
         disjoint_pools=bool(cfg.disjoint_pools),
         val_frac=float(cfg.val_frac),
@@ -185,3 +262,6 @@ def build(cfg, seed: int = 42, verbose: bool = True) -> CMSJetsExperiment:
         n_data=cfg.get("n_data", None),
         seed=seed,
     )
+    if cfg.get("standardize", False):
+        exp.standardize()
+    return exp

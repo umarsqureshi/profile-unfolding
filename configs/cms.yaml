@@ -1,4 +1,9 @@
 # CMS Open Data dijet experiment (all 78 files, 3,414,141 dijets).
+#
+# The profiled methods use a Simulation whose m is drawn per event from the
+# prior U(train_range), and a single-BCE w trained on it. The unprofiled methods
+# use the nominal Simulation (m = 1): run them with
+# --set experiment.nuisance.sim_prior=false and combine with plot.py (README).
 
 run:
   n_runs: 5
@@ -6,7 +11,7 @@ run:
   device: auto
   eval_split: test
   n_bins: 50
-  methods: [ran, profile_ran, omnifold, profile_omnifold, aussie, profile_aussie]
+  methods: [profile_ran, profile_omnifold, profile_aussie]   # unprofiled: nominal run, see above
 
 experiment:
   name: cms
@@ -22,18 +27,24 @@ experiment:
   disjoint_pools: false
   val_frac: 0.1
   test_frac: 0.3
+  standardize: true       # shift and scale the method-network inputs, fitted on the train split
+  jet_order: reco         # jet 1 = leading jet in pT_cor, so Y2 >= 0
   nuisance:
     name: m
     nominal: 1.0
     true_value: 1.7
     init: 1.0
-    train_range: [0.5, 2.0]
+    train_range: [1.0, 2.3]   # also the Simulation prior: must contain search_range
     search_range: [1.0, 2.0]
-    grid_points: 30
+    grid_points: 31          # spacing 1/30: 1.7 is a grid point
     include_anchors: false
+    sim_prior: true          # Simulation m ~ U(train_range) per event, so w = p_theta / p_prior
 
 wfunction:
-  topology: dual_bce
+  topology: single_bce
+  standardize: true        # also standardize the w-network inputs; needs experiment.standardize
+  val_frac: 0.5            # fraction of events used for early stopping
+  net: {width: 50, depth: 3, act: silu, norm: layer, dropout: 0.0}
   ensemble: 10
   aggregate: median
   clip_min: 0.0
@@ -85,41 +96,45 @@ method_defaults:
       optimizer: {name: adam, lr: 1.0e-3}
 
   aussie:
-    epochs: 3
-    batch_size: 2048
-    patience: 2
-    log_every: 1
+    epochs: 50
+    batch_size: 4096
+    patience: 5
+    log_every: 5
     theta_mode: grid
     theta_warmup_epochs: 1
     theta_update_every: 1
-    kernel_scale: median
+    kernel_scale: 1.0
     kernel_p: 2.0
     weight_regularizer: bregman
-    lambda_barrier: 0.01
+    lambda_barrier: 1.0e-3
     weight_clamp: 10.0
     effective_clamp: 10.0
-    unfolder: {width: 32, depth: 3, act: silu}
-    optimizer: {name: radam, lr: 1.0e-3, weight_decay: 0.0}
-    optimizer_theta: {name: sgd, lr: 0.5, momentum: 0.0}
+    unfolder: {width: 50, depth: 3, norm: batch, dropout: 0.0}
+    optimizer: {name: radam, lr: 5.0e-4, weight_decay: 0.0}
+    optimizer_theta: {name: sgd, lr: 0.5, momentum: 0.0}   # theta_mode: gradient
     classifier:
-      width: 128
+      width: 50
       depth: 3
-      act: silu
-      epochs: 1
-      patience: 2
+      norm: layer
+      dropout: 0.0
+      epochs: 50
+      patience: 5
       batch_size: 512
-      log_every: 1
-      optimizer: {name: adam, lr: 5.0e-3}
+      log_every: 5
+      optimizer: {name: adam, lr: 5.0e-4}
 
 methods:
   ran:
     epochs: 100
   profile_ran:
     critic: {spectral_norm: false}
+    lambda_mean: 10.0
+    lambda_var: 1.0
 
 plot:
   split_ratio: true
   truth_ratio_ylim: [0.7, 1.3]
   truth_unprofiled_ylim: [0.5, 1.5]
   reco_ratio_ylim: [0.5, 1.5]
-  reco_xlims: {pt_diff_cor: [-150.0, 300.0]}   # Y2 is signed
+  reco_xlims: {pt_diff_cor: [0.0, 300.0]}      # Y2 >= 0
+  truth_xlims: {pt_sum_gen: [null, 1.6]}       # axis only: the bins and the VLC are unchanged
