@@ -163,6 +163,7 @@ class AussieMethod(Method):
             [tensors["val"][k] for k in keys], int(cfg.batch_size), shuffle=False
         )
         stopper = EarlyStopper(patience=int(patience) if patience else None)
+        best_theta = theta     # theta at the stopper's best epoch, restored with nu
 
         for epoch in range(epochs):
             unfolder.train()
@@ -223,9 +224,12 @@ class AussieMethod(Method):
             if reset:
                 # the objective just changed: restart early stopping
                 stopper = EarlyStopper(patience=stopper.patience)
+                best_theta = theta
                 stop = False
             else:
                 stop = stopper.step(score, unfolder, epoch)
+                if stopper.best_epoch == epoch:
+                    best_theta = theta
 
             if (
                 ctx.verbose
@@ -252,7 +256,7 @@ class AussieMethod(Method):
         logw = logw - np.log(max(float(np.exp(logw).mean()), 1e-12))
         return MethodResult(
             logw_truth=logw,
-            theta=theta if self.profile else None,
+            theta=best_theta if self.profile else None,
             theta_history=theta_history,
             seconds=time.time() - start,
             diagnostics={
