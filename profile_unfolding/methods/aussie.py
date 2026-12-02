@@ -19,7 +19,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from profile_unfolding.methods.base import Method, MethodResult, RunContext
-from profile_unfolding.metrics import weight_summary
+from profile_unfolding.methods.ran import _reco_binning
+from profile_unfolding.metrics import vlc_histograms, weight_summary
 from profile_unfolding.nets import build_mlp, make_optimizer
 from profile_unfolding.training import (
     EarlyStopper,
@@ -105,6 +106,9 @@ def _clamp_logw(logw: torch.Tensor, clamp) -> torch.Tensor:
 class AussieMethod(Method):
     def fit(self, ctx: RunContext) -> MethodResult:
         cfg = self.cfg
+        selection = cfg.get("selection", "val_loss")
+        if selection not in ("val_loss", "reco_vlc"):
+            raise ValueError("aussie.selection must be 'val_loss' or 'reco_vlc'")
         device = ctx.device
         exp = ctx.exp
         start = time.time()
@@ -159,6 +163,7 @@ class AussieMethod(Method):
             [tensors["val"][k] for k in keys], int(cfg.batch_size), shuffle=False
         )
         stopper = EarlyStopper(patience=int(patience) if patience else None)
+        best_theta = theta     # theta at the stopper's best epoch, restored with nu
 
         for epoch in range(epochs):
             unfolder.train()
@@ -215,12 +220,16 @@ class AussieMethod(Method):
                         f"    [epoch {epoch + 1}] theta {previous:.4f} -> {theta:.4f}"
                     )
 
+            score = val_loss if selection == "val_loss" else self._reco_vlc(ctx, unfolder, theta)
             if reset:
                 # the objective just changed: restart early stopping
                 stopper = EarlyStopper(patience=stopper.patience)
+                best_theta = theta
                 stop = False
             else:
-                stop = stopper.step(val_loss, unfolder, epoch)
+                stop = stopper.step(score, unfolder, epoch)
+                if stopper.best_epoch == epoch:
+                    best_theta = theta
 
             if (
                 ctx.verbose
@@ -231,6 +240,8 @@ class AussieMethod(Method):
                     f"    [epoch {epoch + 1:4d}/{epochs}] "
                     f"train={train_loss:+.6f} val={val_loss:+.6f}"
                 )
+                if selection == "reco_vlc":
+                    msg += f" reco_vlc={score:.6f}"
                 print(msg + (f" theta={theta:.3f}" if self.profile else ""))
             if stop:
                 ctx.log(
@@ -245,16 +256,39 @@ class AussieMethod(Method):
         logw = logw - np.log(max(float(np.exp(logw).mean()), 1e-12))
         return MethodResult(
             logw_truth=logw,
-            theta=theta if self.profile else None,
+            theta=best_theta if self.profile else None,
             theta_history=theta_history,
             seconds=time.time() - start,
             diagnostics={
                 "theta_mode": theta_mode,
-                "best_val_loss": stopper.best_loss,
+                "selection": selection,
+                "best_score": stopper.best_loss,
                 "best_epoch": stopper.best_epoch + 1,
                 **weight_summary(np.exp(logw)),
             },
         )
+
+    def _reco_vlc(self, ctx: RunContext, unfolder: nn.Module, theta) -> float:
+        """RAN's selection metric: VLC of the jointly binned detector features
+        on the val split."""
+        exp, cfg = ctx.exp, self.cfg
+        idx = exp.split_idx("sim", "val")
+        if getattr(self, "_reco_vlc_bins", None) is None:
+            data_idx = exp.split_idx("data", "val")
+            self._reco_vlc_bins = _reco_binning(
+                exp.sim.x[idx], exp.data.x[data_idx], exp.data.w[data_idx],
+                int(cfg.get("reco_val_bins", 20)))
+        bin_sim, h_data = self._reco_vlc_bins
+        logw = self.predict_logw(unfolder, exp.sim[idx], ctx.device).astype(np.float64)
+        if cfg.get("weight_clamp") is not None:
+            logw = np.minimum(logw, np.log(float(cfg.weight_clamp)))
+        w = np.exp(logw)
+        if self.profile:
+            w = w * ctx.response_weights(theta)[idx]
+            if cfg.get("effective_clamp") is not None:
+                w = np.minimum(w, float(cfg.effective_clamp))
+        h_sim = np.bincount(bin_sim, weights=w * exp.sim.w[idx], minlength=len(h_data))
+        return vlc_histograms(h_data, h_sim / h_sim.sum())
 
     def _set_response(self, ctx, tensors, theta: float, device) -> None:
         logw_all = np.log(np.clip(ctx.response_weights(theta), 1e-12, None))
