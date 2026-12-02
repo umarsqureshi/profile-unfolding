@@ -77,13 +77,14 @@ method_defaults:
 
   aussie:
     epochs: 200
-    batch_size: 2048
-    patience: 20
+    batch_size: 8192
+    patience: null
+    selection: reco_vlc             # val_loss | reco_vlc
     log_every: 20
     theta_mode: grid       # grid | gradient
     theta_warmup_epochs: 20
     theta_update_every: 10
-    kernel_scale: median
+    kernel_scale: 1.0
     kernel_p: 2.0
     weight_regularizer: null
     weight_clamp: 10.0     # on nu(z)
@@ -92,12 +93,12 @@ method_defaults:
     optimizer: {name: radam, lr: 1.0e-3, weight_decay: 0.0}
     optimizer_theta: {name: sgd, lr: 1.0e-2, momentum: 0.0}   # theta_mode: gradient
     classifier:
-      width: 128
+      width: 32
       depth: 3
       act: silu
       epochs: 50
       patience: 10
-      batch_size: 512
+      batch_size: 8192
       log_every: 10
       optimizer: {name: adam, lr: 5.0e-3}
 

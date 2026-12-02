@@ -96,9 +96,10 @@ method_defaults:
       optimizer: {name: adam, lr: 1.0e-3}
 
   aussie:
-    epochs: 50
+    epochs: 30
     batch_size: 4096
-    patience: 5
+    patience: null
+    selection: reco_vlc             # val_loss | reco_vlc
     log_every: 5
     theta_mode: grid
     theta_warmup_epochs: 1
@@ -119,7 +120,7 @@ method_defaults:
       dropout: 0.0
       epochs: 50
       patience: 5
-      batch_size: 512
+      batch_size: 4096
       log_every: 5
       optimizer: {name: adam, lr: 5.0e-4}
 
