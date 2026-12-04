@@ -114,6 +114,10 @@ methods:
     ema_half_lives: [500, 2000, 8000]   # EMA generators (in generator updates), selected by reco VLC
     snapshot_window: 5           # also the average of the last 5 generators
     differentiable_norm: true    # WGAN generator term blind to the weight scale
+  profile_aussie:
+    lambda_smooth: 1.0           # curvature penalty on log nu, finite step 0.1 in standardized z
+    smooth_step: 0.1
+    smooth_order: 2
 
 plot:
   split_ratio: true
