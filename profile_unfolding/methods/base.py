@@ -51,6 +51,8 @@ class MethodResult:
     theta_history: list[float] = field(default_factory=list)
     seconds: float = 0.0
     diagnostics: dict = field(default_factory=dict)
+    #: per-candidate log weights (ran.export_variants); not saved
+    variants: dict = field(default_factory=dict)
 
     @property
     def weights(self) -> np.ndarray:

@@ -150,6 +150,7 @@ def main(argv=None) -> int:
                               "reco_statistical_floor": reco_floor,
                               "config": cfg.to_dict()})
     results.save_weights(ordered, out_dir / "weights.pkl")
+    results.save_variants(ordered, out_dir / "variants.pkl")
 
     if not args.no_plots:
         print("\n>>> plotting")
