@@ -24,6 +24,10 @@ Stabilizers and regularizers, all off by default:
   lambda_smooth    lambda * mean(D^2), D the finite-difference slope
                    (smooth_order 1) or curvature (2) of log g along z, with
                    step smooth_step in network-input units
+  differentiable_norm
+                   WGAN: normalise the generator's weights by their batch
+                   mean without detaching it, so the adversarial term cannot
+                   move the overall weight scale (only the penalties set it)
 `truth_diagnostic` logs the particle-level VLC of every candidate on the
 validation split; it is never used for the selection.
 """
@@ -106,6 +110,9 @@ class RANMethod(Method):
         ema_half_lives = [float(h) for h in (cfg.get("ema_half_lives", None) or [])]
         snapshot_window = int(cfg.get("snapshot_window", 0) or 0)
         scale_free = adversary == "bce"
+        # normalise the generator's weights by a batch mean that carries the
+        # gradient, so the adversarial term exerts no force on the scale
+        differentiable_norm = bool(cfg.get("differentiable_norm", False))
 
         # spectral norm on the critic for RAN, off for Profile RAN, unless set
         use_sn = (bool(cfg.critic.spectral_norm)
@@ -207,7 +214,8 @@ class RANMethod(Method):
                         scores = critic(y_mc).squeeze(-1)
                         for p in critic.parameters():
                             p.requires_grad_(True)
-                        g_loss = self._generator_loss(scores, weff, lambda_mean, lambda_var)
+                        g_loss = self._generator_loss(scores, weff, lambda_mean, lambda_var,
+                                                      differentiable_norm)
                     else:
                         g_loss = _bce_generator_loss(logits_mc, weff, bce_generator)
                         if lambda_mean or lambda_var:
@@ -409,10 +417,14 @@ class RANMethod(Method):
         return loss + gp_lambda * _gradient_penalty(critic, y_reco[truth], y_reco[alt])
 
     @staticmethod
-    def _generator_loss(scores, weff, lambda_mean: float, lambda_var: float):
+    def _generator_loss(scores, weff, lambda_mean: float, lambda_var: float,
+                        differentiable_norm: bool = False):
         """WGAN generator loss on weights normalised by their detached batch
-        mean, plus (mean - 1)^2 and variance penalties on the weights."""
-        adv = -(weff / (weff.mean().detach() + 1e-8) * scores).mean()
+        mean (or, with `differentiable_norm`, by the mean itself, which makes
+        the term blind to the overall scale), plus (mean - 1)^2 and variance
+        penalties on the weights."""
+        norm = weff.mean() if differentiable_norm else weff.mean().detach()
+        adv = -(weff / (norm + 1e-8) * scores).mean()
         penalty = lambda_mean * (weff.mean() - 1.0) ** 2 + lambda_var * weff.var()
         return adv + penalty
 
