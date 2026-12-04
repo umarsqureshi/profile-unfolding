@@ -6,6 +6,11 @@ particle-level network lw_z = log nu(z) is then trained so that the residual
 detector features. Profiled, theta is either profiled on the shared grid
 (`theta_mode: grid`) or trained jointly with nu by gradient descent through a
 differentiable w (`theta_mode: gradient`).
+
+`lambda_smooth` (off by default) adds RAN's finite-difference curvature
+(`smooth_order` 2) or slope (1) penalty on log nu along z, with step
+`smooth_step` in network-input units, to the training loss (not to the
+validation loss).
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from profile_unfolding.methods.base import Method, MethodResult, RunContext
-from profile_unfolding.methods.ran import _reco_binning
+from profile_unfolding.methods.ran import _reco_binning, _Smoothness
 from profile_unfolding.metrics import vlc_histograms, weight_summary
 from profile_unfolding.nets import build_mlp, make_optimizer
 from profile_unfolding.training import (
@@ -115,6 +120,7 @@ class AussieMethod(Method):
         seed_everything(ctx.seed)
 
         classifier = get_reco_classifier(ctx, cfg.classifier, verbose=ctx.verbose)
+        self._smooth = _Smoothness.from_config(cfg)
         self._wfunc = ctx.wfunc
         self._standardization = exp.standardization
         sim = exp.sim
@@ -297,7 +303,13 @@ class AussieMethod(Method):
 
     def _batch_loss(self, unfolder, classifier, batch, theta_param) -> torch.Tensor:
         z, x, w, logw_resp = batch
-        lw_z = _clamp_logw(unfolder(z).squeeze(-1), self.cfg.weight_clamp)
+        smooth = getattr(self, "_smooth", None) if torch.is_grad_enabled() else None
+        if smooth is None:
+            lw_raw, smooth_penalty = unfolder(z).squeeze(-1), None
+        else:
+            out = unfolder(smooth.shifted(z)).squeeze(-1)
+            lw_raw, smooth_penalty = out[:len(z)], smooth.penalty(out, len(z))
+        lw_z = _clamp_logw(lw_raw, self.cfg.weight_clamp)
         lw_total = lw_z
         if self.profile:
             if theta_param is not None:
@@ -318,7 +330,8 @@ class AussieMethod(Method):
         classifier.eval()
         with torch.no_grad():
             lw_x = classifier(x).squeeze(-1)
-        return self._kernel_loss(x, lw_total, lw_x, w) + penalty
+        loss = self._kernel_loss(x, lw_total, lw_x, w) + penalty
+        return loss if smooth_penalty is None else loss + smooth_penalty
 
     def _weight_penalty(self, lw_z: torch.Tensor) -> torch.Tensor:
         """Optional Bregman barrier lambda * mean(nu - log nu - 1) on nu(z)."""

@@ -131,6 +131,15 @@ methods:
     critic: {spectral_norm: false}
     lambda_mean: 10.0
     lambda_var: 1.0
+    lambda_smooth: 0.1           # curvature penalty on log g, finite step 0.1 in standardized z
+    smooth_step: 0.1
+    smooth_order: 2
+    ema_half_lives: [500, 2000, 8000]   # EMA generators (in generator updates), selected by reco VLC
+    snapshot_window: 5           # also the average of the last 5 generators
+  profile_aussie:
+    lambda_smooth: 0.1           # curvature penalty on log nu, as for Profile RAN
+    smooth_step: 0.1
+    smooth_order: 2
 
 plot:
   split_ratio: true

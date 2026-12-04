@@ -49,17 +49,19 @@ class RANGenerator(nn.Module):
 
     `log_softplus` is g = 1 + log(softplus(a) + 1/e), which grows only
     logarithmically; `exp` is g = exp(a).  Both give g = 1 at a = 0.
+    `softplus` is g = softplus(a), the OmniRAN head.
     """
 
     INV_E = 0.36787944117144233
+    OUTPUTS = ("log_softplus", "exp", "softplus")
 
     def __init__(self, dim_in: int, width: int = 50, depth: int = 3,
                  dropout: float = 0.0, act: str = "leaky_relu",
                  norm: Optional[str] = "batch", output: str = "log_softplus"):
         super().__init__()
-        if output not in ("log_softplus", "exp"):
-            raise ValueError(f"ran.generator.output must be 'log_softplus' or "
-                             f"'exp', got '{output}'")
+        if output not in self.OUTPUTS:
+            raise ValueError(f"ran.generator.output must be one of {self.OUTPUTS}, "
+                             f"got '{output}'")
         self.output = output
         self.net = MLP(dim_in, 1, width=width, depth=depth, act=act,
                        dropout=dropout, norm=norm)
@@ -68,15 +70,18 @@ class RANGenerator(nn.Module):
         raw = self.net(z)
         if self.output == "exp":
             return raw.clamp(-30.0, 30.0).exp()
+        if self.output == "softplus":
+            return F.softplus(raw)
         return 1.0 + torch.log(F.softplus(raw) + self.INV_E)
 
 
 class RANCritic(nn.Module):
-    """Detector-level WGAN critic with its output clamped to [-clamp, clamp]."""
+    """Detector-level critic (or BCE discriminator) with its output clamped to
+    [-clamp, clamp]; `clamp=None` leaves it unrestricted."""
 
     def __init__(self, dim_in: int, width: int = 50, depth: int = 3,
                  dropout: float = 0.0, spectral_norm: bool = True,
-                 clamp: float = 10.0, act: str = "leaky_relu",
+                 clamp: Optional[float] = 10.0, act: str = "leaky_relu",
                  norm: Optional[str] = "layer"):
         super().__init__()
         self.clamp = clamp
@@ -84,7 +89,10 @@ class RANCritic(nn.Module):
                        dropout=dropout, norm=norm, spectral_norm=spectral_norm)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.clamp(self.net(x), -self.clamp, self.clamp)
+        out = self.net(x)
+        if self.clamp is None:
+            return out
+        return torch.clamp(out, -self.clamp, self.clamp)
 
 
 def build_mlp(cfg, dim_in: int, dim_out: int = 1) -> MLP:

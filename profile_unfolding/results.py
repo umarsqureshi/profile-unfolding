@@ -334,6 +334,16 @@ def save_weights(bundles: list[ResultBundle], path: Path) -> None:
         pickle.dump(payload, handle)
 
 
+def save_variants(bundles: list[ResultBundle], path: Path) -> None:
+    """Per-candidate log weights of the runs that exported them
+    (ran.export_variants); nothing is written when none did."""
+    payload = {b.key: [r.variants for r in b.runs] for b in bundles
+               if any(r.variants for r in b.runs)}
+    if payload:
+        with open(path, "wb") as handle:
+            pickle.dump(payload, handle)
+
+
 def load_weights(path: Path) -> list[ResultBundle]:
     with open(path, "rb") as handle:
         payload = pickle.load(handle)
