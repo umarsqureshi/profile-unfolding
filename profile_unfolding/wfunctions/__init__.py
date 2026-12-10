@@ -1,5 +1,5 @@
-"""The response ratio w(z, x, nominal -> theta) shared by every profiled method,
-and its evaluation on the theta grid."""
+"""The response ratio w(z, x, theta) shared by every profiled method, and its
+evaluation on the Simulation at one theta or on a grid of theta values."""
 
 from __future__ import annotations
 
@@ -14,13 +14,13 @@ from profile_unfolding.data import Experiment
 
 @dataclass
 class WGrid:
-    """w on the shared theta grid for every Simulation (and Data) event, so all
-    profiled methods reweight with identical numbers."""
+    """w on a grid of theta values for every Simulation event."""
 
     thetas: np.ndarray
     w_sim: np.ndarray
-    w_data: Optional[np.ndarray]
     nominal: float
+    #: the per-theta winsorization of the Simulation-side w
+    winsorize_pct: Optional[float] = None
 
     def index_of(self, theta: float) -> int:
         return int(np.argmin(np.abs(self.thetas - theta)))
@@ -38,23 +38,24 @@ class WGrid:
         return "\n".join(lines)
 
 
+def sim_row(wfunc, exp: Experiment, theta: float,
+            winsorize_pct: Optional[float] = 99.0) -> np.ndarray:
+    """w(theta) for every Simulation event, winsorized at the winsorize_pct-th
+    percentile of the Simulation."""
+    w = wfunc.w_on(exp.sim, theta)
+    if winsorize_pct:
+        w = np.clip(w, 0.0, float(np.percentile(w, winsorize_pct)))
+    return w
+
+
 def build_w_grid(wfunc, exp: Experiment, thetas: np.ndarray,
-                 winsorize_pct: Optional[float] = 99.0, with_data: bool = True,
-                 verbose: bool = True) -> WGrid:
-    """Evaluate w on the grid; the Simulation-side w is winsorized per theta."""
+                 winsorize_pct: Optional[float] = 99.0, verbose: bool = True) -> WGrid:
+    """Evaluate w on a theta grid; each row is a `sim_row`."""
     w_sim = np.empty((len(thetas), len(exp.sim)), dtype=np.float32)
     for j, theta in enumerate(thetas):
-        w = wfunc.w_on(exp.sim, theta)
-        if winsorize_pct:
-            w = np.clip(w, 0.0, float(np.percentile(w, winsorize_pct)))
-        w_sim[j] = w
-    w_data = None
-    if with_data:
-        w_data = np.empty((len(thetas), len(exp.data)), dtype=np.float32)
-        for j, theta in enumerate(thetas):
-            w_data[j] = wfunc.w_on(exp.data, theta)
+        w_sim[j] = sim_row(wfunc, exp, theta, winsorize_pct)
     grid = WGrid(thetas=np.asarray(thetas, dtype=np.float64), w_sim=w_sim,
-                 w_data=w_data, nominal=wfunc.nominal)
+                 nominal=wfunc.nominal, winsorize_pct=winsorize_pct)
     if verbose:
         print(grid.summary())
     return grid
@@ -72,11 +73,6 @@ def load_wfunction(cfg, path: str, exp: Experiment, device: torch.device):
     if cfg.topology == "analytic_gaussian":
         from profile_unfolding.wfunctions.analytic import GaussianWFunction
         return GaussianWFunction.load(path)
-    if cfg.topology == "dual_bce":
-        from profile_unfolding.wfunctions.dual_bce import DualBCEWFunction
-        return DualBCEWFunction.load(
-            path, exp, aggregate=cfg.get("aggregate", None),
-            eval_batch_size=int(cfg.get("eval_batch_size", 100_000)), device=device)
     if cfg.topology == "single_bce":
         from profile_unfolding.wfunctions.single_bce import SingleBCEWFunction
         return SingleBCEWFunction.load(
@@ -88,7 +84,7 @@ def load_wfunction(cfg, path: str, exp: Experiment, device: torch.device):
 
 def make_wfunction(cfg, exp: Experiment, device: torch.device, seed: int,
                    verbose: bool = True):
-    """The closed-form w (Gaussian) or a freshly trained single- or dual-BCE w."""
+    """The closed-form w (Gaussian) or a freshly trained single-BCE w (CMS)."""
     _check_sim_prior(cfg, exp)
     if cfg.topology == "analytic_gaussian":
         from profile_unfolding.wfunctions.analytic import GaussianWFunction
@@ -96,10 +92,6 @@ def make_wfunction(cfg, exp: Experiment, device: torch.device, seed: int,
                                  channel=int(cfg.get("channel", 1)),
                                  clip_max=float(cfg.get("clip_max", 20.0)),
                                  clip_min=float(cfg.get("clip_min", 0.0)))
-    if cfg.topology == "dual_bce":
-        from profile_unfolding.wfunctions.dual_bce import train_dual_w_function
-        return train_dual_w_function(exp, cfg, device=device, seed=seed,
-                                     verbose=verbose)
     if cfg.topology == "single_bce":
         from profile_unfolding.wfunctions.single_bce import train_single_w_function
         return train_single_w_function(exp, cfg, device=device, seed=seed,

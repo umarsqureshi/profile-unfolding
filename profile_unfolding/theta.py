@@ -1,10 +1,13 @@
-"""The nuisance-parameter estimator shared by every profiled method.
+"""The M-step of Profile OmniFold (Zhu et al., arXiv:2302.05390, and the
+original implementation of arXiv:2512.07074):
 
-    Q(theta) = E_data[ log w(z, x, nominal -> theta) ]  (- optional Gaussian prior)
+    Q(theta) = sum_i a_i log w(z_i, x_i, theta) / sum_i a_i ,
 
-maximised on the shared grid. Q is maximal at the Data's true nuisance value
-(Gibbs' inequality). It uses the Data's particle-level values, so it is a
-closure-test estimator.
+maximised over a grid of theta values. The sum runs over Simulation events i,
+and a_i are the posterior weights of the current iteration: the pull weights
+times w(theta_n) times the sample weight. They weight the Simulation pairs to
+p_data(x) p_model(z | x), so the Data enter only through their detector-level
+values.
 """
 
 from __future__ import annotations
@@ -22,42 +25,25 @@ EPS = 1e-14
 @dataclass
 class ThetaProfiler:
     grid: WGrid
-    data_weights: Optional[np.ndarray] = None
-    penalty_center: Optional[float] = None
-    penalty_sigma: float = 1.0
-    #: Data events the estimator may use (train + val by default)
-    data_idx: Optional[np.ndarray] = None
+    #: Simulation events of the M-step (train + val by default)
+    sim_idx: Optional[np.ndarray] = None
 
     @property
     def thetas(self) -> np.ndarray:
         return self.grid.thetas
 
-    def q_values(self) -> np.ndarray:
-        w_data = self.grid.w_data
-        if self.data_idx is not None:
-            w_data = w_data[:, self.data_idx]
-        log_w = np.log(np.clip(w_data, EPS, None))
-        if self.data_weights is None:
-            q = log_w.mean(axis=1)
-        else:
-            weights = np.asarray(self.data_weights, dtype=np.float64)
-            if self.data_idx is not None:
-                weights = weights[self.data_idx]
-            q = (log_w * weights).sum(axis=1) / weights.sum()
-        if self.penalty_center is not None:
-            q = q - 0.5 * ((self.thetas - self.penalty_center) / self.penalty_sigma) ** 2
-        return q
+    def q_values(self, posterior_w: np.ndarray) -> np.ndarray:
+        """Q(theta) on the grid for posterior weights a_i on every Simulation
+        event (only those in sim_idx are used)."""
+        a = np.asarray(posterior_w, dtype=np.float64)
+        w_sim = self.grid.w_sim
+        if self.sim_idx is not None:
+            a, w_sim = a[self.sim_idx], w_sim[:, self.sim_idx]
+        q = np.empty(len(self.thetas))
+        for j in range(len(self.thetas)):      # row by row: w_sim is (n_theta, n_sim)
+            q[j] = np.dot(np.log(np.clip(w_sim[j].astype(np.float64), EPS, None)), a)
+        return q / max(a.sum(), 1e-300)
 
-    def best(self) -> tuple[float, np.ndarray]:
-        q = self.q_values()
+    def best(self, posterior_w: np.ndarray) -> tuple[float, np.ndarray]:
+        q = self.q_values(posterior_w)
         return float(self.thetas[int(np.argmax(q))]), q
-
-    def scan_table(self) -> str:
-        theta, q = self.best()
-        rows = ["    theta      Q"]
-        step = max(len(self.thetas) // 8, 1)
-        for j in range(0, len(self.thetas), step):
-            mark = " <-" if j == int(np.argmax(q)) else ""
-            rows.append(f"    {self.thetas[j]:5.3f}  {q[j]:+.5f}{mark}")
-        rows.append(f"    argmax theta = {theta:.4f}")
-        return "\n".join(rows)

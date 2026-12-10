@@ -34,7 +34,8 @@ class GaussianWFunction:
 
     def logw_torch(self, z: torch.Tensor, x: torch.Tensor,
                    m_alt: torch.Tensor) -> torch.Tensor:
-        """Differentiable log w in `m_alt`, for AUSSIE's `theta_mode: gradient`."""
+        """Differentiable log w in `m_alt`, for the theta gradient of Profile RAN
+        and Profile AUSSIE."""
         m_nom = torch.full_like(m_alt, float(self.nominal))
         z0 = z[..., :1]
         y2 = x[..., self.channel:self.channel + 1]

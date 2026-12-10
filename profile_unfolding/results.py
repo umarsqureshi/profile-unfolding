@@ -335,8 +335,8 @@ def save_weights(bundles: list[ResultBundle], path: Path) -> None:
 
 
 def save_variants(bundles: list[ResultBundle], path: Path) -> None:
-    """Per-candidate log weights of the runs that exported them
-    (ran.export_variants); nothing is written when none did."""
+    """Per-candidate log weights of the runs that exported them (Profile
+    OmniFold: one per start); nothing is written when none did."""
     payload = {b.key: [r.variants for r in b.runs] for b in bundles
                if any(r.variants for r in b.runs)}
     if payload:

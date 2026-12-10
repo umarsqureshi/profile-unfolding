@@ -1,22 +1,38 @@
-# Unfolding via Reweighting without Iterating in the Presence of Nuisance Parameters
+# Simultaneous Parameter Estimation and Unbinned Unfolding without Iterating
 
-This is the official repository accompanying the paper *Unfolding via Reweighting without
-Iterating in the Presence of Nuisance Parameters*. It contains all data and code needed to reproduce the two numerical experiments in the paper: the
-two-channel Gaussian example and the CMS Open Data dijet example.
+This is the official repository accompanying the paper *Simultaneous Parameter
+Estimation and Unbinned Unfolding without Iterating*. It contains all data and code
+needed to reproduce the two numerical experiments in the paper: the two-channel
+Gaussian example and the CMS Open Data dijet example.
 
-Six methods are run on one shared experiment, one shared response ratio and one shared evaluation:
+Six methods are run on one experiment, one response ratio w(z, x, θ) and one
+evaluation:
 
-| key                | method           | nuisance |
-|--------------------|------------------|----------|
+| Key                | Method           | Nuisance Parameter θ |
+|--------------------|------------------|----------------------|
 | `ran`              | RAN              | fixed at θ̄ |
-| `profile_ran`      | Profile RAN      | profiled |
+| `profile_ran`      | Profile RAN      | trained with the generator, then fixed at its average |
 | `omnifold`         | OmniFold         | fixed at θ̄ |
-| `profile_omnifold` | Profile OmniFold | profiled |
+| `profile_omnifold` | Profile OmniFold | EM M-step on a grid, several starts |
 | `aussie`           | AUSSIE           | fixed at θ̄ |
-| `profile_aussie`   | Profile AUSSIE   | profiled |
+| `profile_aussie`   | Profile AUSSIE   | trained jointly with the unfolder |
 
-All profiled methods update θ with the same grid search,
-which maximises `E_data[log w]`. 
+The profiled methods update θ as follows. None of them uses the Data at particle level.
+
+- **Profile RAN.** θ is a parameter trained by Adam through the adversarial term,
+  using the differentiable w; the weight penalties see w detached. After a search
+  phase, θ is fixed at the average of its values over the later part of that
+  phase. w is then evaluated there for every Simulation event, and the
+  remaining epochs train the generator and the critic with these fixed weights.
+  The checkpoint selection starts at the freeze, and θ̂ is the fixed value.
+- **Profile OmniFold.** This is the original recipe (Zhu et al., arXiv:2302.05390 and
+  arXiv:2512.07074). After each iteration, θ maximizes
+  Σᵢ aᵢ log w(zᵢ, xᵢ, θ) / Σᵢ aᵢ over a grid, with aᵢ the pull weights times
+  w(θₙ) times the sample weight. The fit is run from several starting values,
+  and the start whose final step-1 classifier is closest to chance is kept
+  (goodness of fit V = 1 − 2 |accuracy − 0.5|).
+- **Profile AUSSIE.** θ is trained by plain SGD together with the unfolder, using
+  the differentiable w, and θ̂ is its value at the selected epoch.
 
 ## Installation
 
@@ -32,11 +48,11 @@ pip install -r requirements.txt
 
 ## Samples
 
-**Gaussian.** Nothing to download: all of the 2M events are generated from the
-seed when a run starts. `X ~ N(0, 1)`, `Y1 = X + Z1`, `Y2 = X + θ Z2`. The pool
+**Gaussian.** There is nothing to download. All 2M events are generated from the
+seed when a run starts: `X ~ N(0, 1)`, `Y1 = X + Z1`, `Y2 = X + θ Z2`. The pool
 is split into disjoint Simulation (θ̄ = 1) and Data (θ = 1.5) halves, and the
 Data carry the weight `exp(0.8 X)`, so their particle-level spectrum is
-`N(0.8, 1)`.
+`N(0.8, 1)`. The response ratio w is analytic.
 
 **CMS Open Data.** Download the 78 files of the `SIM600_Jet300_pT375-infGeV`
 simulation (about 18 GB, from Zenodo through `energyflow`) and build the dijet
@@ -49,7 +65,7 @@ python download_cms.py
 The files go to `data/cms/` (set `PROFILE_UNFOLDING_CMS_DIR` to put them
 elsewhere), and the selected jets are cached in
 `data/cms/jets_a78_pt500-1000_eta2.4_q2.npz` (about 100 MB). Building the cache
-needs about 25 GB of RAM, but only once; an interrupted download resumes when
+needs about 25 GB of RAM, but only once. An interrupted download resumes when
 the command is repeated. For a quick test with one file:
 
 ```bash
@@ -63,14 +79,15 @@ python run.py --config configs/cms.yaml --runs 1 --set experiment.n_files=1
 python run.py --config configs/gaussian.yaml     # writes runs/gaussian/
 ```
 
-The command builds the experiment and the w-function, trains every method for
-5 independent runs (seeds 42, 1042, ...), evaluates them on the test split and
-makes the plots.
+This builds the experiment and the analytic w, then trains all six methods for 5
+independent runs (seeds 42, 1042, ...). It evaluates them on the test split and
+makes the plots. Per run on an A100 GPU: Profile RAN takes about 45 minutes
+(620 epochs), RAN about 40, and the other methods a few minutes each.
 
 For CMS, the profiled methods use a Simulation whose m is drawn per event from
 the prior U(1.0, 2.3), so that the learned w = p(x | z, θ) / p_prior(x | z)
-stays bounded over the search range; the unprofiled methods use the nominal
-Simulation (m = 1). They are run separately, with the same seeds, and combined:
+stays bounded over the search range. The unprofiled methods use the nominal
+Simulation (m = 1). The two are run separately, with the same seeds, and combined:
 
 ```bash
 python run.py --config configs/cms.yaml --out-dir runs/cms_profiled
@@ -80,31 +97,29 @@ python plot.py runs/cms_nominal runs/cms_profiled --out-dir runs/cms \
     --methods ran profile_ran omnifold profile_omnifold aussie profile_aussie
 ```
 
-The first command trains the w-function (10 classifiers, each separating
-detector events at response θ from the Simulation, on the same truth events) in
-about 15 minutes on a GPU and saves it as `w_function.pt`, then runs Profile
-RAN, Profile OmniFold and Profile AUSSIE (about 75 minutes for 5 runs). In the
-second, RAN takes about 2 hours per run on a GPU; OmniFold and AUSSIE together
-take about 20 minutes.
+The first command trains the w-function and saves it as `w_function.pt`. This
+takes about 15 minutes on a GPU: 10 classifiers, each separating detector
+events at response θ from the Simulation, on the same truth events. It then runs
+Profile RAN, Profile OmniFold and Profile AUSSIE, which take about 32, 11 and 4
+minutes per run. In the second command, RAN takes about 2 hours per run;
+OmniFold and AUSSIE take a few minutes.
 
 Useful options:
 
 ```
 --methods ran profile_ran ...   run a subset of the methods
 --runs N                        independent runs per method
---first-run K                   start at run K (seed 42 + 1000 K), to split the runs over jobs
+--first-run K                   start at run K (seed + 1000 K), to split the runs over jobs
+--seed S                        the dataset realization and the base of the run seeds
 --load-w PATH                   reuse a saved w-function
 --out-dir DIR                   output directory (default runs/<config name>)
 --set key.path=value ...        override any config value
 ```
 
-The methods can be run as separate jobs and combined afterwards. Each method
-seeds itself, so the result does not depend on what else runs in the same
-job. The one exception is the AUSSIE pair, which shares one classifier per run:
-keep `aussie` and `profile_aussie` in the same job (for CMS they are not paired,
-since they use different Simulations). The runs of one method can also be split
-over jobs, and plot.py merges them in run order; for example, the CMS RAN with
-one run per job:
+Each method seeds itself, so its result does not depend on what else runs in
+the same job. The methods and the runs can therefore be split over jobs and
+combined afterwards; plot.py merges run directories in run order. For example,
+the CMS RAN with one run per job:
 
 ```bash
 for k in 0 1 2 3 4; do
@@ -117,6 +132,13 @@ python plot.py runs/cms_ran_r{0,1,2,3,4} runs/cms_nominal_rest runs/cms_profiled
     --methods ran profile_ran omnifold profile_omnifold aussie profile_aussie
 ```
 
+The paper's tables average 25 runs: 5 dataset realizations (`--seed 42, 142,
+242, 342, 442`) with 5 runs each (`--first-run 0 ... 4`, so run k of seed S
+uses seed S + 1000 k). For CMS, the w-function is trained once per realization
+(any profiled job saves it as `w_function.pt`), and every profiled run of the
+paper loaded it with `--load-w`. A w used in the same process that trained it
+gives slightly different numbers from the same w loaded.
+
 ## Outputs and plots
 
 Every run directory contains
@@ -126,14 +148,15 @@ Every run directory contains
   over the runs, next to the statistical floor and the unweighted Simulation;
 - `summary_reco.txt`, `summary_reco.csv`: the detector-level VLC divergence
   between the reweighted Simulation and the Data for each detector-level
-  observable, binned as in the `reco_closure` figures;
+  observable, binned as in the `reco_closure` figures, with w at each run's θ̂;
 - `results.json`: the same per run, plus the θ trajectories and the config;
 - `weights.pkl`: the particle-level weights of every run; `w_function.pt`;
-- the figures, as PDF and PNG, all normalized densities. Bands combine the
+- `variants.pkl`: for Profile OmniFold, the weights from every start;
+- the figures, as PDF and PNG, all normalized densities. The bands combine the
   spread over runs and the statistical uncertainty:
   - `truth_comparison_<obs>`: unfolded particle-level spectra, with
-    Profiled/Truth and Unprofiled/Truth ratio panels; the plotted histograms
-    are also saved as `truth_comparison_<obs>.npz` (by plot.py);
+    Profiled/Truth and Unprofiled/Truth ratio panels; plot.py also saves the
+    plotted histograms as `truth_comparison_<obs>.npz`;
   - `reco_closure_<obs>`: the reweighted Simulation against the Data for each
     detector-level observable, with Profiled/Data and Unprofiled/Data panels;
   - `theta_convergence`: θ during training for the profiled methods;
@@ -161,28 +184,39 @@ python plot.py runs/cms_nominal runs/cms_profiled --out-dir runs/cms_zoom \
     --set "plot.truth_xlims.pt_sum_gen=[null,1.8]"
 ```
 
-## Variations
+## Settings
+
+The θ settings of each profiled method are in the `methods:` block of each
+config:
+
+- `profile_ran`:
+  - `theta_warmup_epochs`: epochs at the initial value;
+  - `theta_freeze_epochs`: the length of the search phase;
+  - `theta_average_skip_epochs`: the start of the average;
+  - `optimizer_theta`;
+  - `epochs`: the total, including the fixed phase.
+- `profile_omnifold`:
+  - `grid` (`search_range`, `points`): the M-step grid;
+  - `theta_init_list`: the starts.
+- `profile_aussie`: `optimizer_theta` (in `method_defaults.aussie`).
+
+`experiment.nuisance.search_range` bounds θ for the gradient methods. On CMS,
+Profile AUSSIE's per-epoch detector-level score takes w at the nearest of the
+`grid_points` values in that range.
 
 ```bash
-# CMS at another true nuisance value on the grid (spacing 1/30); the w-function
-# is learned on the Simulation alone, so it can be reused
+# CMS at another true nuisance value; the w-function is learned on the
+# Simulation alone, so it can be reused
 python run.py --config configs/cms.yaml --set experiment.nuisance.true_value=1.3 \
     --load-w runs/cms_profiled/w_function.pt --out-dir runs/cms_profiled_1.3
 python run.py --config configs/cms.yaml --methods ran omnifold aussie \
     --set experiment.nuisance.true_value=1.3 experiment.nuisance.sim_prior=false \
     --out-dir runs/cms_nominal_1.3
-# below 1, extend the prior and the search grid at the same spacing (w is retrained)
-python run.py --config configs/cms.yaml --set experiment.nuisance.true_value=0.8 \
-    'experiment.nuisance.train_range=[0.5,2.3]' 'experiment.nuisance.search_range=[0.5,2.0]' \
-    experiment.nuisance.grid_points=46
-
-# Profile AUSSIE with theta trained by gradient descent instead of the grid
-python run.py --config configs/gaussian.yaml --methods aussie profile_aussie \
-    --set method_defaults.aussie.theta_mode=gradient
 
 # a different initial nuisance value for the profiled methods
-python run.py --config configs/gaussian.yaml --set method_defaults.ran.theta_init=1.6 \
-    method_defaults.omnifold.theta_init=1.6 method_defaults.aussie.theta_init=1.6
+python run.py --config configs/gaussian.yaml --methods profile_ran profile_omnifold profile_aussie \
+    --set methods.profile_ran.theta_init=1.6 methods.profile_aussie.theta_init=1.6 \
+    "methods.profile_omnifold.theta_init_list=[1.6]"
 ```
 
 ## Layout
@@ -194,8 +228,8 @@ plot.py             re-evaluate and replot saved runs
 download_cms.py     CMS Open Data download and cache
 profile_unfolding/
   data/             experiments (gaussian.py, cms.py) and the shared container
-  wfunctions/       analytic Gaussian w, learned single- and dual-classifier w, theta grid
+  wfunctions/       the analytic Gaussian w, the learned single-classifier w, w on theta grids
   methods/          ran.py, omnifold.py, aussie.py
-  theta.py          the shared nuisance estimator
+  theta.py          the M-step of Profile OmniFold
   metrics.py, results.py, plotting.py, nets.py, training.py, config.py
 ```

@@ -4,6 +4,9 @@
 # prior U(train_range), and a single-BCE w trained on it. The unprofiled methods
 # use the nominal Simulation (m = 1): run them with
 # --set experiment.nuisance.sim_prior=false and combine with plot.py (README).
+# Nuisance updates: Profile RAN trains theta by gradient for a search phase and
+# fixes it at its step average; Profile OmniFold uses the EM M-step on its own
+# grid from several starts; Profile AUSSIE trains theta by gradient throughout.
 
 run:
   n_runs: 5
@@ -35,8 +38,8 @@ experiment:
     true_value: 1.7
     init: 1.0
     train_range: [1.0, 2.3]   # also the Simulation prior: must contain search_range
-    search_range: [1.0, 2.0]
-    grid_points: 31          # spacing 1/30: 1.7 is a grid point
+    search_range: [1.0, 2.0]  # theta is kept in this range
+    grid_points: 31          # Profile AUSSIE's epoch score takes w at the nearest of these
     include_anchors: false
     sim_prior: true          # Simulation m ~ U(train_range) per event, so w = p_theta / p_prior
 
@@ -56,11 +59,6 @@ wfunction:
   optimizer: {lr: 1.0e-3}
   eval_batch_size: 100000
 
-theta:
-  split: fit
-  penalty_center: null
-  penalty_sigma: 1.0
-
 method_defaults:
   ran:
     epochs: 13
@@ -76,8 +74,6 @@ method_defaults:
     reco_val_bins: 20
     pretrain_steps: 50
     pretrain_lr: 1.0e-3
-    theta_warmup_epochs: 1
-    theta_update_every: 1
     generator: {width: 50, depth: 3, norm: batch, dropout: 0.0, output: log_softplus}
     critic: {width: 50, depth: 3, norm: layer, dropout: 0.0, spectral_norm: null, clamp: 10.0}
     optimizer_generator: {name: rmsprop, lr: 2.0e-4}
@@ -101,9 +97,6 @@ method_defaults:
     patience: null
     selection: reco_vlc             # val_loss | reco_vlc
     log_every: 5
-    theta_mode: grid
-    theta_warmup_epochs: 1
-    theta_update_every: 1
     kernel_scale: 1.0
     kernel_p: 2.0
     weight_regularizer: bregman
@@ -112,7 +105,7 @@ method_defaults:
     effective_clamp: 10.0
     unfolder: {width: 50, depth: 3, norm: batch, dropout: 0.0}
     optimizer: {name: radam, lr: 5.0e-4, weight_decay: 0.0}
-    optimizer_theta: {name: sgd, lr: 0.5, momentum: 0.0}   # theta_mode: gradient
+    optimizer_theta: {name: sgd, lr: 0.5, momentum: 0.0}   # Profile AUSSIE's theta
     classifier:
       width: 50
       depth: 3
@@ -137,6 +130,17 @@ methods:
     ema_half_lives: [500, 2000, 8000]   # EMA generators (in generator updates), selected by reco VLC
     snapshot_window: 5           # also the average of the last 5 generators
     differentiable_norm: true    # WGAN generator term blind to the weight scale
+    # theta: kept at the initial value for 1 epoch, trained for 13 (the search
+    # phase), fixed at its average over the last 12, then 12 epochs at fixed theta
+    epochs: 26
+    theta_warmup_epochs: 1
+    theta_freeze_epochs: 13
+    theta_average_skip_epochs: 1
+    optimizer_theta: {name: adam, lr: 1.0e-3}
+  profile_omnifold:              # the original recipe (arXiv:2512.07074)
+    classifier: {epochs: 20, patience: 3}
+    grid: {search_range: [1.0, 1.9], points: 33}   # the M-step grid
+    theta_init_list: [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8]
   profile_aussie:
     lambda_smooth: 0.1           # curvature penalty on log nu, as for Profile RAN
     smooth_step: 0.1

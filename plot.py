@@ -50,8 +50,10 @@ def main(argv=None) -> int:
     out_dir = args.out_dir or args.run_dirs[0]
 
     def experiment_key(run_cfg):
+        # the Simulation prior and the theta grid settings do not change the events
         block = run_cfg.to_dict()["experiment"]
-        for name in ("sim_prior", "train_range"):
+        for name in ("sim_prior", "train_range", "search_range", "grid_points",
+                     "include_anchors", "init"):
             block["nuisance"].pop(name, None)
         return block
 
@@ -121,7 +123,7 @@ def main(argv=None) -> int:
             wfunc = load_wfunction(run_cfg.wfunction, str(w_path), run_exp, device)
             wfuncs.setdefault(w_path.resolve(), (wfunc, run_exp))
             cache[key] = build_w_grid(
-                wfunc, run_exp, thetas, with_data=False, verbose=False,
+                wfunc, run_exp, thetas, verbose=False,
                 winsorize_pct=run_cfg.wfunction.get("winsorize_pct", 99.0))
         wgrids[bundle.label] = cache[key]
 

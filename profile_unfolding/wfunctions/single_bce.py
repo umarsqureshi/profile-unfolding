@@ -7,9 +7,10 @@ with theta labelling both:
     log w(z, x, theta) = g(z, x, theta) - g(z, x, nominal)
 
 Both classes share the truth distribution, so no second network has to divide
-out a truth-level ratio as in `dual_bce`. The subtraction makes w(nominal) = 1
-exactly and cancels any error of g that does not depend on theta. Members are
-combined as in `dual_bce`, and the interface also takes physical units.
+out a truth-level ratio. The subtraction makes w(nominal) = 1 exactly and
+cancels any error of g that does not depend on theta. The members of the
+ensemble are combined by the median (or the mean) of their ratios, and the
+interface also takes physical units.
 
 With `nuisance.sim_prior` the reference is the Simulation averaged over the
 prior pi = U(train_range), so w = p(x | z, theta) / p_pi(x | z) = exp g,
@@ -30,7 +31,6 @@ import torch.nn.functional as F
 from profile_unfolding.data import Experiment, Sample
 from profile_unfolding.nets import build_mlp, make_optimizer
 from profile_unfolding.training import EarlyStopper
-from profile_unfolding.wfunctions.dual_bce import diagnose
 
 DEFAULT_NET = {"width": 50, "depth": 3, "act": "silu", "norm": "layer", "dropout": 0.0}
 
@@ -213,7 +213,8 @@ class SingleBCEWFunction:
     def logw_torch(
         self, z: torch.Tensor, x: torch.Tensor, m_alt: torch.Tensor
     ) -> torch.Tensor:
-        """Differentiable log w in `m_alt`, for AUSSIE's `theta_mode: gradient`.
+        """Differentiable log w in `m_alt`, for the theta gradient of Profile RAN and
+        Profile AUSSIE.
 
         The members are combined by the mean of log w (the median is not
         smooth in theta), clipped like `w_on`, and not winsorized.
@@ -388,3 +389,13 @@ def train_single_w_function(
     if verbose:
         print(diagnose(wfunc, exp))
     return wfunc
+
+
+def diagnose(wfunc, exp: Experiment, thetas=(1.0, 1.3, 1.7, 2.0)) -> str:
+    """w on the Simulation at a few theta values (the Simulation only)."""
+    lines = ["  w-function diagnostics", "    theta   w_sim mean / p50 / p99"]
+    for theta in thetas:
+        w_sim = wfunc.w_on(exp.sim, theta)
+        p50, p99 = np.percentile(w_sim, [50, 99])
+        lines.append(f"    {theta:5.2f}   {w_sim.mean():6.3f} / {p50:6.3f} / {p99:7.3f}")
+    return "\n".join(lines)

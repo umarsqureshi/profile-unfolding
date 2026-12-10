@@ -20,11 +20,13 @@ import numpy as np
 class Nuisance:
     """The scalar nuisance parameter.
 
-    `train_range` is what the w-function is trained on, `search_range` what is
-    profiled over. With `include_anchors`, the nominal, initial and true values
-    are inserted into the grid when the uniform spacing misses them. The
-    Simulation is at the nominal value, or with `sim_prior` at a value drawn
-    per event from U(train_range), which must then contain the search range.
+    `train_range` is what the w-function is trained on, `search_range` the
+    range theta is kept in. The grid is `grid_points` uniformly spaced values
+    over the search range; with `include_anchors`, the nominal and initial
+    values are inserted when the spacing misses them (the true value never is).
+    The Simulation is at the nominal value, or with `sim_prior` at a value
+    drawn per event from U(train_range), which must then contain the search
+    range. The true value only sets the Data.
     """
 
     name: str = "m"
@@ -46,8 +48,7 @@ class Nuisance:
     @property
     def anchors(self) -> tuple[float, ...]:
         lo, hi = self.search_range
-        return tuple(v for v in (self.nominal, self.init, self.true_value)
-                     if lo <= v <= hi)
+        return tuple(v for v in (self.nominal, self.init) if lo <= v <= hi)
 
     @property
     def grid(self) -> np.ndarray:
@@ -233,8 +234,7 @@ class Experiment(ABC):
             f"  sim : {len(self.sim):>8d} events  data: {len(self.data):>8d} events",
             f"  nuisance {nu.name}: nominal={nu.nominal} true={nu.true_value} "
             f"init={nu.init} search_range={nu.search_range} "
-            f"({len(nu.grid)} grid points, true value "
-            f"{'on' if nu.on_grid(nu.true_value) else 'off'} the grid)",
+            f"({len(nu.grid)} grid points)",
             "  splits: " + ", ".join(
                 f"{k}={len(v)}" for k, v in self.splits["sim"].items()),
         ]

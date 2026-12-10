@@ -3,9 +3,9 @@
 A detector-level classifier gives lw_x = log p_data(x) / p_sim(x). The
 particle-level network lw_z = log nu(z) is then trained so that the residual
 1 - nu(z) w(theta) / r(x) has zero RKHS norm under a Gaussian kernel on the
-detector features. Profiled, theta is either profiled on the shared grid
-(`theta_mode: grid`) or trained jointly with nu by gradient descent through a
-differentiable w (`theta_mode: gradient`).
+detector features. Profiled, theta is trained jointly with nu by gradient
+descent (`optimizer_theta`) through the differentiable w, and kept within the
+experiment's search range; theta-hat is its value at the selected epoch.
 
 `lambda_smooth` (off by default) adds RAN's finite-difference curvature
 (`smooth_order` 2) or slope (1) penalty on log nu along z, with step
@@ -48,13 +48,10 @@ def _classifier_bce(module: nn.Module, batch) -> torch.Tensor:
     return (loss_pos + loss_neg) / 2
 
 
-def get_reco_classifier(ctx: RunContext, cfg, verbose: bool = True) -> nn.Module:
-    """The Data/Simulation classifier of this run, trained once and shared by
-    AUSSIE and Profile AUSSIE."""
-    cache_key = ("aussie_reco_classifier", ctx.run_index)
-    if cache_key in ctx.cache:
-        return ctx.cache[cache_key]
-
+def train_reco_classifier(ctx: RunContext, cfg, verbose: bool = True) -> nn.Module:
+    """The Data/Simulation classifier r_psi of this run. Each method trains its
+    own right after seeding, so AUSSIE and Profile AUSSIE on the same Simulation
+    get the same classifier, and neither depends on what else runs in the job."""
     exp, device = ctx.exp, ctx.device
     sim, data = exp.sim, exp.data
     x_sim = to_tensor(sim.x, device)
@@ -97,7 +94,6 @@ def get_reco_classifier(ctx: RunContext, cfg, verbose: bool = True) -> nn.Module
         verbose=verbose,
     )
     module.eval()
-    ctx.cache[cache_key] = module
     return module
 
 
@@ -119,7 +115,7 @@ class AussieMethod(Method):
         start = time.time()
         seed_everything(ctx.seed)
 
-        classifier = get_reco_classifier(ctx, cfg.classifier, verbose=ctx.verbose)
+        classifier = train_reco_classifier(ctx, cfg.classifier, verbose=ctx.verbose)
         self._smooth = _Smoothness.from_config(cfg)
         self._wfunc = ctx.wfunc
         self._standardization = exp.standardization
@@ -132,18 +128,13 @@ class AussieMethod(Method):
                 "z": to_tensor(sim.z[idx], device),
                 "x": to_tensor(sim.x[idx], device),
                 "w": to_tensor(w_norm[idx], device),
-                "logw": torch.zeros(len(idx), device=device),
-                "idx": idx,
             }
 
         theta = self.theta_init(ctx)
         theta_history = [theta] if self.profile else []
-        theta_mode = cfg.get("theta_mode", "grid") if self.profile else "fixed"
         theta_param: Optional[nn.Parameter] = None
-        if theta_mode == "gradient":
+        if self.profile:
             theta_param = nn.Parameter(torch.tensor([float(theta)], device=device))
-        elif theta_mode == "grid":
-            self._set_response(ctx, tensors, theta, device)
 
         unfolder = build_mlp(cfg.unfolder, sim.dim_z, 1).to(device)
         optimizer = make_optimizer(unfolder.parameters(), cfg.optimizer)
@@ -155,10 +146,8 @@ class AussieMethod(Method):
 
         epochs = int(cfg.epochs)
         patience = cfg.get("patience", None)
-        warmup = int(cfg.theta_warmup_epochs)
-        update_every = int(cfg.theta_update_every)
         log_every = int(cfg.get("log_every", 0) or 0)
-        keys = ("z", "x", "w", "logw")
+        keys = ("z", "x", "w")
         train_loader = TensorLoader(
             [tensors["train"][k] for k in keys],
             int(cfg.batch_size),
@@ -205,37 +194,11 @@ class AussieMethod(Method):
                 theta = float(theta_param.detach().cpu())
                 theta_history.append(theta)
 
-            reset = False
-            if (
-                theta_mode == "grid"
-                and (epoch + 1) >= warmup
-                and (epoch + 1) % update_every == 0
-            ):
-                reset = len(theta_history) == 1
-                previous = theta
-                theta = self.profile_theta(ctx)
-                self._set_response(ctx, tensors, theta, device)
-                theta_history.append(theta)
-                if reset:
-                    ctx.log(
-                        f"    [epoch {epoch + 1}] first theta update -> "
-                        f"{theta:.4f}; resetting model selection"
-                    )
-                elif ctx.verbose and previous != theta:
-                    print(
-                        f"    [epoch {epoch + 1}] theta {previous:.4f} -> {theta:.4f}"
-                    )
-
+            # the selected epoch's theta is theta-hat
             score = val_loss if selection == "val_loss" else self._reco_vlc(ctx, unfolder, theta)
-            if reset:
-                # the objective just changed: restart early stopping
-                stopper = EarlyStopper(patience=stopper.patience)
+            stop = stopper.step(score, unfolder, epoch)
+            if stopper.best_epoch == epoch:
                 best_theta = theta
-                stop = False
-            else:
-                stop = stopper.step(score, unfolder, epoch)
-                if stopper.best_epoch == epoch:
-                    best_theta = theta
 
             if (
                 ctx.verbose
@@ -266,7 +229,6 @@ class AussieMethod(Method):
             theta_history=theta_history,
             seconds=time.time() - start,
             diagnostics={
-                "theta_mode": theta_mode,
                 "selection": selection,
                 "best_score": stopper.best_loss,
                 "best_epoch": stopper.best_epoch + 1,
@@ -290,19 +252,15 @@ class AussieMethod(Method):
             logw = np.minimum(logw, np.log(float(cfg.weight_clamp)))
         w = np.exp(logw)
         if self.profile:
-            w = w * ctx.response_weights(theta)[idx]
+            # w at the point of the experiment's theta grid nearest to theta
+            w = w * ctx.w_nearest(theta)[idx]
             if cfg.get("effective_clamp") is not None:
                 w = np.minimum(w, float(cfg.effective_clamp))
         h_sim = np.bincount(bin_sim, weights=w * exp.sim.w[idx], minlength=len(h_data))
         return vlc_histograms(h_data, h_sim / h_sim.sum())
 
-    def _set_response(self, ctx, tensors, theta: float, device) -> None:
-        logw_all = np.log(np.clip(ctx.response_weights(theta), 1e-12, None))
-        for entry in tensors.values():
-            entry["logw"].copy_(to_tensor(logw_all[entry["idx"]], device))
-
     def _batch_loss(self, unfolder, classifier, batch, theta_param) -> torch.Tensor:
-        z, x, w, logw_resp = batch
+        z, x, w = batch
         smooth = getattr(self, "_smooth", None) if torch.is_grad_enabled() else None
         if smooth is None:
             lw_raw, smooth_penalty = unfolder(z).squeeze(-1), None
@@ -312,19 +270,14 @@ class AussieMethod(Method):
         lw_z = _clamp_logw(lw_raw, self.cfg.weight_clamp)
         lw_total = lw_z
         if self.profile:
-            if theta_param is not None:
-                m_alt = theta_param.expand(len(z)).unsqueeze(-1)
-                # the w-function takes physical units
-                z_phys, x_phys = (
-                    (z, x)
-                    if self._standardization is None
-                    else self._standardization.reverse(z, x)
-                )
-                lw_total = lw_z + self._wfunc.logw_torch(z_phys, x_phys, m_alt).squeeze(
-                    -1
-                )
-            else:
-                lw_total = lw_z + logw_resp
+            m_alt = theta_param.expand(len(z)).unsqueeze(-1)
+            # the w-function takes physical units
+            z_phys, x_phys = (
+                (z, x)
+                if self._standardization is None
+                else self._standardization.reverse(z, x)
+            )
+            lw_total = lw_z + self._wfunc.logw_torch(z_phys, x_phys, m_alt).squeeze(-1)
             lw_total = _clamp_logw(lw_total, self.cfg.get("effective_clamp"))
         penalty = self._weight_penalty(lw_z)
         classifier.eval()

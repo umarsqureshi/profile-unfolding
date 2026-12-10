@@ -1,22 +1,25 @@
 """RAN and Profile RAN: adversarial reweighting of the Simulation.
 
-The generator g(z) reweights particle-level Simulation events; the critic
-compares the reweighted detector-level Simulation with the Data. Profile RAN
-uses the effective weight g(z) w(z, x, theta) and profiles theta on the shared
-grid. Each minibatch mixes Simulation and Data events from the training
-splits. The checkpoint is selected without particle-level information, by the
+The generator g(z) reweights particle-level Simulation events; a WGAN-GP critic
+compares the reweighted detector-level Simulation with the Data, and the
+generator loss adds a (mean - 1)^2 and a variance penalty on the weights. Each
+minibatch mixes Simulation and Data events from the training splits. The
+checkpoint is selected without particle-level information, by the
 detector-level VLC between the reweighted Simulation and the Data on the
 validation split.
 
-`adversary: wgan` (default) is WGAN-GP with a (mean - 1)^2 and variance
-penalty on the weights. `adversary: bce` is the OmniRAN game: a balanced
-weighted-BCE discriminator, and a generator that sees the detached logits
-through weights normalised to unit mean, denominator included, so the game is
-blind to the weight scale and needs no penalty (`bce_generator`:
-non_saturating or minimax).
+Profile RAN uses the effective weight g(z) w(z, x, theta). theta is a
+parameter trained with the generator (`optimizer_theta`) through the
+adversarial term only, through the differentiable w; the weight penalties see w
+detached. After `theta_warmup_epochs` at the initial value it is trained for
+`theta_freeze_epochs` epochs (the search phase), then fixed at the average of
+its values over the steps of the search phase after the first
+`theta_average_skip_epochs` epochs. w is then evaluated at this value for every
+Simulation event, and the remaining epochs train the generator and the critic
+with these fixed weights. The checkpoint selection and the moving averages
+start at the freeze, and theta-hat is the fixed value.
 
-Stabilizers and regularizers, all off by default:
-  generator_every  update the generator on every k-th minibatch only
+Options of the generator:
   ema_half_lives   exponential moving averages of the generator (half-lives
                    in generator updates), scored as selection candidates
   snapshot_window  the average of the last k raw snapshots' normalised
@@ -25,11 +28,9 @@ Stabilizers and regularizers, all off by default:
                    (smooth_order 1) or curvature (2) of log g along z, with
                    step smooth_step in network-input units
   differentiable_norm
-                   WGAN: normalise the generator's weights by their batch
-                   mean without detaching it, so the adversarial term cannot
-                   move the overall weight scale (only the penalties set it)
-`truth_diagnostic` logs the particle-level VLC of every candidate on the
-validation split; it is never used for the selection.
+                   normalise the generator's weights by their batch mean
+                   without detaching it, so the adversarial term cannot move
+                   the overall weight scale (only the penalties set it)
 """
 
 from __future__ import annotations
@@ -69,10 +70,11 @@ class RANMethod(Method):
 
         theta = self.theta_init(ctx)
         theta_history = [theta]
-        w_full = (ctx.response_weights(theta).astype(np.float32) if self.profile
-                  else np.ones(n_mc, dtype=np.float32))
+        # the response weights of the Simulation rows: 1 unprofiled; profiled, w at
+        # the live theta during the search phase (set per minibatch), then the
+        # fixed table at the frozen theta
+        w_full = np.ones(n_mc, dtype=np.float32)
         w_combined = np.ones(n_mc + n_data, dtype=np.float32)
-        w_combined[:n_mc] = w_full
 
         oidx_tr = np.concatenate([exp.split_idx("sim", "train"),
                                   n_mc + exp.split_idx("data", "train")])
@@ -96,23 +98,35 @@ class RANMethod(Method):
         eff_clamp = _optional_float(cfg.get("effective_clamp", None))
         epochs = int(cfg.epochs)
         eval_every = int(cfg.eval_every)
-        warmup = int(cfg.theta_warmup_epochs)
-        update_every = int(cfg.theta_update_every)
-        adversary = str(cfg.get("adversary", "wgan"))
-        if adversary not in ("wgan", "bce"):
-            raise ValueError(f"ran.adversary must be 'wgan' or 'bce', got '{adversary}'")
-        bce_generator = str(cfg.get("bce_generator", "non_saturating"))
-        if bce_generator not in ("non_saturating", "minimax"):
-            raise ValueError(f"ran.bce_generator must be 'non_saturating' or 'minimax', "
-                             f"got '{bce_generator}'")
-        generator_every = int(cfg.get("generator_every", 1))
         smooth = _Smoothness.from_config(cfg)
         ema_half_lives = [float(h) for h in (cfg.get("ema_half_lives", None) or [])]
         snapshot_window = int(cfg.get("snapshot_window", 0) or 0)
-        scale_free = adversary == "bce"
-        # normalise the generator's weights by a batch mean that carries the
-        # gradient, so the adversarial term exerts no force on the scale
         differentiable_norm = bool(cfg.get("differentiable_norm", False))
+
+        theta_param = opt_theta = None
+        theta_frozen = not self.profile    # unprofiled: theta is the nominal value
+        if self.profile:
+            warmup = int(cfg.get("theta_warmup_epochs", 0) or 0)
+            freeze_epochs = int(cfg.get("theta_freeze_epochs", 0) or 0)
+            avg_skip = int(cfg.get("theta_average_skip_epochs", 1))
+            if freeze_epochs <= 0 or warmup + freeze_epochs >= epochs:
+                raise ValueError("profile_ran needs 0 < theta_freeze_epochs < epochs - "
+                                 f"theta_warmup_epochs, got {freeze_epochs} with "
+                                 f"{epochs} epochs and {warmup} warm-up epochs")
+            theta_param = torch.nn.Parameter(torch.tensor([float(theta)], device=device))
+            opt_theta = make_optimizer([theta_param], cfg.get("optimizer_theta",
+                                                              {"name": "adam", "lr": 1.0e-3}))
+            lo, hi = exp.nuisance.search_range
+            stdz = exp.standardization
+
+            def logw_live(z_b, y_b, theta_t):
+                """log w(z, x, theta) on standardized network inputs."""
+                z_p, x_p = (z_b, y_b) if stdz is None else stdz.reverse(z_b, y_b)
+                m_alt = theta_t.expand(len(z_b)).unsqueeze(-1)     # (n, 1)
+                return ctx.wfunc.logw_torch(z_p, x_p, m_alt).reshape(-1)
+
+        theta_sum = theta_count = None                 # step average for the freeze
+        theta_diag = {"grad_rms": []}
 
         # spectral norm on the critic for RAN, off for Profile RAN, unless set
         use_sn = (bool(cfg.critic.spectral_norm)
@@ -138,8 +152,6 @@ class RANMethod(Method):
         sim_reco_bin, data_reco_hist = _reco_binning(
             sim.x[sim_sel], data.x[data_sel], data.w[data_sel],
             int(cfg.reco_val_bins))
-        truth_diag = (_TruthDiagnostic(exp, sim_sel, data_sel)
-                      if cfg.get("truth_diagnostic", False) else None)
 
         ema = [_GeneratorEMA(generator, h) for h in ema_half_lives]
         snapshots: deque = deque(maxlen=max(snapshot_window, 1))
@@ -148,116 +160,115 @@ class RANMethod(Method):
         bests = {name: _empty_best(theta) for name in names}
         history = []          # (epoch, detector-level val VLC, theta)
         variant_history = []  # (epoch, candidate, detector-level val VLC)
-        truth_history = []    # (epoch, candidate, particle-level val VLC)
-        minibatch = 0
         for epoch in range(epochs):
             d_losses, g_losses = [], []
+            grad_sq = torch.zeros(1, device=device)
+            grad_n = 0
             for z_b, y_b, lab_b, sw_b, wr_b in loader:
                 alt = lab_b.squeeze() == 0
                 if int(alt.sum()) < 10:
                     continue
-                minibatch += 1
 
-                if adversary == "wgan":
-                    for _ in range(n_disc):
-                        generator.eval()
-                        with torch.no_grad():
-                            g = _clip(generator(z_b).squeeze(-1), clamp)
-                            weff = (g * wr_b * sw_b) if self.profile else (g * sw_b)
-                            if eff_clamp is not None:
-                                weff = weff.clamp(0.0, eff_clamp)
-                            # Data rows keep their sample weight; the Simulation
-                            # rows are normalised to unit mean
-                            weff = torch.where(lab_b.squeeze() == 1, sw_b, weff)
-                            weff = weff / (weff[alt].mean() + 1e-8)
-                            weff = torch.where(lab_b.squeeze() == 1, sw_b, weff)
-                        critic.train()
-                        opt_disc.zero_grad(set_to_none=True)
-                        d_loss = self._critic_loss(critic, y_b, lab_b, weff, gp_lambda)
-                        d_loss.backward()
-                        _clip_grad(critic, grad_clip)
-                        opt_disc.step()
-                        d_losses.append(d_loss.detach())
-                else:
-                    z_mc = z_b[alt]
-                    for _ in range(n_disc):
-                        generator.eval()
-                        with torch.no_grad():
-                            weff = self._effective(_clip(generator(z_mc).squeeze(-1), clamp),
-                                                   wr_b[alt], sw_b[alt], eff_clamp)
-                        critic.train()
-                        opt_disc.zero_grad(set_to_none=True)
-                        d_loss = _bce_discriminator_loss(critic(y_b).squeeze(-1), lab_b,
-                                                         weff, sw_b)
-                        d_loss.backward()
-                        _clip_grad(critic, grad_clip)
-                        opt_disc.step()
-                        d_losses.append(d_loss.detach())
-
-                if (minibatch - 1) % generator_every != 0:
-                    continue
-                if adversary == "bce":
-                    critic.eval()
+                if not theta_frozen:
+                    # search phase: w at the live theta
                     with torch.no_grad():
-                        logits_mc = critic(y_b[alt]).squeeze(-1)
+                        wr_b = wr_b.clone()
+                        wr_b[alt] = logw_live(z_b[alt], y_b[alt], theta_param.detach()).exp()
+                for _ in range(n_disc):
+                    generator.eval()
+                    with torch.no_grad():
+                        g = _clip(generator(z_b).squeeze(-1), clamp)
+                        weff = (g * wr_b * sw_b) if self.profile else (g * sw_b)
+                        if eff_clamp is not None:
+                            weff = weff.clamp(0.0, eff_clamp)
+                        # Data rows keep their sample weight; the Simulation
+                        # rows are normalised to unit mean
+                        weff = torch.where(lab_b.squeeze() == 1, sw_b, weff)
+                        weff = weff / (weff[alt].mean() + 1e-8)
+                        weff = torch.where(lab_b.squeeze() == 1, sw_b, weff)
+                    critic.train()
+                    opt_disc.zero_grad(set_to_none=True)
+                    d_loss = self._critic_loss(critic, y_b, lab_b, weff, gp_lambda)
+                    d_loss.backward()
+                    _clip_grad(critic, grad_clip)
+                    opt_disc.step()
+                    d_losses.append(d_loss.detach())
+
                 for _ in range(m_gen):
                     generator.train()
                     opt_gen.zero_grad(set_to_none=True)
                     z_mc, y_mc, sw_mc = z_b[alt], y_b[alt], sw_b[alt]
                     g, smooth_penalty = _generate(generator, z_mc, smooth)
                     g = _clip(g, clamp)
-                    weff = self._effective(g, wr_b[alt], sw_mc, eff_clamp)
-                    if adversary == "wgan":
-                        critic.eval()
-                        for p in critic.parameters():
-                            p.requires_grad_(False)
-                        scores = critic(y_mc).squeeze(-1)
-                        for p in critic.parameters():
-                            p.requires_grad_(True)
-                        g_loss = self._generator_loss(scores, weff, lambda_mean, lambda_var,
-                                                      differentiable_norm)
+                    step_theta = not theta_frozen and epoch >= warmup
+                    if step_theta:
+                        opt_theta.zero_grad(set_to_none=True)
+                        wr_mc = logw_live(z_mc, y_mc, theta_param).exp()
+                        weff = self._effective(g, wr_mc, sw_mc, eff_clamp)
+                        # the weight penalties must not move theta
+                        weff_pen = self._effective(g, wr_mc.detach(), sw_mc, eff_clamp)
                     else:
-                        g_loss = _bce_generator_loss(logits_mc, weff, bce_generator)
-                        if lambda_mean or lambda_var:
-                            g_loss = g_loss + (lambda_mean * (weff.mean() - 1.0) ** 2
-                                               + lambda_var * weff.var())
+                        weff = self._effective(g, wr_b[alt], sw_mc, eff_clamp)
+                        weff_pen = None
+                    critic.eval()
+                    for p in critic.parameters():
+                        p.requires_grad_(False)
+                    scores = critic(y_mc).squeeze(-1)
+                    for p in critic.parameters():
+                        p.requires_grad_(True)
+                    g_loss = self._generator_loss(scores, weff, lambda_mean, lambda_var,
+                                                  differentiable_norm, weff_pen)
                     if smooth_penalty is not None:
                         g_loss = g_loss + smooth_penalty
                     g_loss.backward()
                     _clip_grad(generator, grad_clip)
                     opt_gen.step()
+                    if step_theta:
+                        grad = (theta_param.grad.detach() if theta_param.grad is not None
+                                else torch.zeros_like(theta_param))
+                        grad_sq = grad_sq + grad.pow(2)
+                        grad_n += 1
+                        opt_theta.step()
+                        with torch.no_grad():
+                            theta_param.clamp_(lo, hi)
+                        if epoch >= warmup + avg_skip:
+                            t_now = theta_param.detach()
+                            theta_sum = t_now.clone() if theta_sum is None else theta_sum + t_now
+                            theta_count = 1 if theta_count is None else theta_count + 1
                     for shadow in ema:
                         shadow.update(generator)
                     g_losses.append(g_loss.detach())
 
-            if (self.profile and (epoch + 1) >= warmup
-                    and (epoch + 1) % update_every == 0):
-                first = len(theta_history) == 1
-                new_theta = self.profile_theta(ctx)
-                if new_theta != theta or first:
-                    theta = new_theta
-                    w_full = ctx.response_weights(theta).astype(np.float32)
+            if self.profile:
+                theta = float(theta_param.detach().cpu())
+                if grad_n:
+                    theta_diag["grad_rms"].append(float((grad_sq / grad_n).sqrt().cpu()))
+                if not theta_frozen and epoch + 1 >= warmup + freeze_epochs:
+                    theta = (float((theta_sum / theta_count).cpu()) if theta_count
+                             else theta)
+                    theta_frozen = True
+                    with torch.no_grad():
+                        theta_param.fill_(theta)
+                    # from here on, w at the frozen theta for every Simulation event
+                    w_full = ctx.w_exact(theta).astype(np.float32)
                     w_combined[:n_mc] = w_full
                     wr_tr = w_combined[oidx_tr]
                     loader = self._make_loader(z_tr, y_tr, lab_tr, sw_tr, wr_tr,
                                                batch_size, device)
-                    # the averages restart from the live generator
                     for shadow in ema:
                         shadow.reset(generator)
                     snapshots.clear()
-                theta_history.append(theta)
-                if first:
-                    # the objective has changed: restart selection and optimizers
-                    ctx.log(f"    [epoch {epoch + 1}] first theta update -> "
-                            f"{theta:.4f}; resetting selection + optimizers")
                     bests = {name: _empty_best(theta, epoch) for name in names}
-                    opt_gen = make_optimizer(generator.parameters(), cfg.optimizer_generator)
-                    opt_disc = make_optimizer(critic.parameters(), cfg.optimizer_critic)
-                elif theta_history[-2] != theta:
-                    ctx.log(f"    [epoch {epoch + 1}] theta "
-                            f"{theta_history[-2]:.4f} -> {theta:.4f}")
+                    theta_diag.update(frozen_epoch=epoch + 1, frozen_average=theta,
+                                      average_steps=theta_count or 0)
+                    ctx.log(f"    [epoch {epoch + 1}] theta frozen at its step average "
+                            f"{theta:.4f} over {theta_count or 0} steps; selection starts")
+                theta_history.append(theta)
+                if ctx.verbose and (epoch + 1) % max(eval_every * 10, 1) == 0:
+                    print(f"    [epoch {epoch + 1}] theta = {theta:.4f}")
 
-            if (epoch + 1) % eval_every == 0 or epoch == epochs - 1:
+            # the selection starts at the freeze
+            if theta_frozen and ((epoch + 1) % eval_every == 0 or epoch == epochs - 1):
                 def score(g_sel):
                     w_reco = g_sel * sw_mc_sel
                     if self.profile:
@@ -272,8 +283,6 @@ class RANMethod(Method):
                     reco = score(g_sel)
                     if name != "raw":
                         variant_history.append([epoch + 1, name, reco])
-                    if truth_diag is not None:
-                        truth_history.append([epoch + 1, name, truth_diag(g_sel)])
                     if reco < bests[name]["score"]:
                         bests[name] = {"score": reco, "theta": theta, "epoch": epoch,
                                        "variant": name, "states": states, "norms": norms}
@@ -281,10 +290,10 @@ class RANMethod(Method):
 
                 for shadow in ema:
                     g_ema = self._predict_weights(shadow.model, z_sel, clamp, device)
-                    if _weights_sane(g_ema, scale_free=scale_free):
+                    if _weights_sane(g_ema):
                         consider(shadow.name, g_ema, [_state(shadow.model)], [1.0])
                 g_sel = self._predict_weights(generator, z_sel, clamp, device)
-                if not _weights_sane(g_sel, scale_free=scale_free):
+                if not _weights_sane(g_sel):
                     if ctx.verbose and (epoch + 1) % (eval_every * 10) == 0:
                         print(f"    [epoch {epoch + 1:4d}/{epochs}] skipping "
                               f"checkpoint (weight mean={g_sel.mean():.3g})")
@@ -312,38 +321,27 @@ class RANMethod(Method):
                                             sim.z, clamp, device)
         else:
             weights = self._predict_weights(generator, sim.z, clamp, device)
-        variants = {}
-        if cfg.get("export_variants", False):
-            for name, cand in bests.items():
-                if cand["states"] is not None:
-                    w_c = self._predict_average(generator, zip(cand["states"], cand["norms"]),
-                                                sim.z, clamp, device)
-                    variants[name] = {"logw": np.log(np.clip(w_c, 1e-12, None)),
-                                      "epoch": cand["epoch"] + 1, "score": cand["score"],
-                                      "theta": cand["theta"]}
         logw = np.log(np.clip(weights, 1e-12, None))
         weights = np.exp(logw)
-        if not _weights_sane(weights, scale_free=scale_free):
+        if not _weights_sane(weights):
             ctx.log(f"    WARNING: final generator looks collapsed "
                     f"(mean={weights.mean():.3g})")
         diagnostics = {"best_val_reco_vlc": best["score"],
                        "best_epoch": best["epoch"] + 1,
                        "val_history": history,
                        "spectral_norm": use_sn,
+                       **({"theta_gradient": theta_diag} if self.profile else {}),
                        **weight_summary(weights)}
         if len(names) > 1:
             diagnostics.update(best_variant=best["variant"], variant_history=variant_history,
                                variant_best={k: {"score": v["score"], "epoch": v["epoch"] + 1}
                                              for k, v in bests.items()})
-        if truth_diag is not None:
-            diagnostics["truth_history"] = truth_history
         return MethodResult(
             logw_truth=logw,
             theta=theta if self.profile else None,
             theta_history=theta_history if self.profile else [],
             seconds=time.time() - start,
             diagnostics=diagnostics,
-            variants=variants,
         )
 
     def _effective(self, g, wr, sw, eff_clamp):
@@ -418,14 +416,15 @@ class RANMethod(Method):
 
     @staticmethod
     def _generator_loss(scores, weff, lambda_mean: float, lambda_var: float,
-                        differentiable_norm: bool = False):
+                        differentiable_norm: bool = False, weff_pen=None):
         """WGAN generator loss on weights normalised by their detached batch
         mean (or, with `differentiable_norm`, by the mean itself, which makes
         the term blind to the overall scale), plus (mean - 1)^2 and variance
         penalties on the weights."""
         norm = weff.mean() if differentiable_norm else weff.mean().detach()
         adv = -(weff / (norm + 1e-8) * scores).mean()
-        penalty = lambda_mean * (weff.mean() - 1.0) ** 2 + lambda_var * weff.var()
+        wp = weff if weff_pen is None else weff_pen       # search phase: w detached
+        penalty = lambda_mean * (wp.mean() - 1.0) ** 2 + lambda_var * wp.var()
         return adv + penalty
 
 
@@ -520,55 +519,6 @@ class _GeneratorEMA:
         self.model.load_state_dict(generator.state_dict())
 
 
-def _mean_one(weights: torch.Tensor) -> torch.Tensor:
-    """weights / mean(weights), differentiable through the mean; dividing by
-    the detached maximum first only protects the floating-point range."""
-    scale = weights.detach().max().clamp_min(torch.finfo(weights.dtype).tiny)
-    scaled = weights / scale
-    return scaled / scaled.mean()
-
-
-def _bce_discriminator_loss(logits, labels, weights_mc, sample_w):
-    """1/2 E_data[sw softplus(-s)] + 1/2 E_sim[u softplus(s)], u the detached
-    Simulation weights at unit mean (Simulation rows of the batch, in order)."""
-    truth = labels.squeeze() == 1
-    s = logits.double()
-    sw_d = sample_w[truth].double()
-    real = (sw_d * F.softplus(-s[truth])).sum() / sw_d.sum().clamp_min(1e-300)
-    fake = (_mean_one(weights_mc.detach().double()) * F.softplus(s[~truth])).mean()
-    return 0.5 * (real + fake)
-
-
-def _bce_generator_loss(logits_mc, weff, kind: str):
-    """The generator's BCE objective on detached logits, through unit-mean
-    weights: non_saturating 1/2 E[u softplus(-s)], minimax -1/2 E[u softplus(s)]."""
-    u = _mean_one(weff.double())
-    s = logits_mc.detach().double()
-    if kind == "minimax":
-        return -0.5 * (u * F.softplus(s)).mean()
-    return 0.5 * (u * F.softplus(-s)).mean()
-
-
-class _TruthDiagnostic:
-    """Particle-level VLC of the reweighted validation Simulation against the
-    validation Data truth (first truth observable, 50 bins). Diagnostic only."""
-
-    def __init__(self, exp, sim_sel, data_sel, n_bins: int = 50):
-        obs = exp.observables_z[0]
-        self.x_sim = obs(exp.sim.z_phys[sim_sel])
-        self.w_sim = exp.sim.w[sim_sel]
-        x_data = obs(exp.data.z_phys[data_sel])
-        lo, hi = (obs.xlims if obs.xlims else
-                  np.quantile(np.concatenate([x_data, self.x_sim]), obs.qlims))
-        self.bins = np.linspace(lo, hi, n_bins + 1)
-        h, _ = np.histogram(x_data, bins=self.bins, weights=exp.data.w[data_sel])
-        self.h_data = h / h.sum()
-
-    def __call__(self, g: np.ndarray) -> float:
-        h, _ = np.histogram(self.x_sim, bins=self.bins, weights=g * self.w_sim)
-        return vlc_histograms(self.h_data, h / h.sum())
-
-
 def _reco_binning(x_sim, x_data, w_data, n_bins: int):
     """Joint quantile binning of the detector-level features of the validation
     split. Returns the flat bin of every Simulation event and the normalised
@@ -599,13 +549,7 @@ def _gradient_penalty(critic, x_real, x_fake) -> torch.Tensor:
     return ((grads.norm(2, dim=1) - 1.0) ** 2).mean()
 
 
-def _weights_sane(weights: np.ndarray, mean_lo: float = 0.1, mean_hi: float = 10.0,
-                  scale_free: bool = False) -> bool:
-    """Reject a collapsed generator before it can be selected. The BCE game
-    leaves the weight scale free, so there only a finite, positive and
-    non-degenerate output is required."""
+def _weights_sane(weights: np.ndarray, mean_lo: float = 0.1, mean_hi: float = 10.0) -> bool:
+    """Reject a collapsed generator before it can be selected."""
     mean = float(np.mean(weights))
-    if scale_free:
-        return (bool(np.all(np.isfinite(weights))) and mean > 0.0
-                and float(np.std(weights)) > 0.0)
     return np.isfinite(mean) and mean_lo <= mean <= mean_hi and float(np.std(weights)) > 0.0

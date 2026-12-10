@@ -5,8 +5,9 @@
     python run.py --config configs/cms.yaml --methods profile_ran --runs 3
     python run.py --config configs/cms.yaml --load-w runs/cms/w_function.pt
 
-The experiment, the w-function and the theta profiler are built once and shared
-by every method.
+The experiment and the w-function are built once and shared by every method;
+each method seeds itself, so its result does not depend on what else runs in
+the same job.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ from profile_unfolding.config import load_config
 from profile_unfolding.data import build_experiment
 from profile_unfolding.methods import METHODS, RunContext, build_method
 from profile_unfolding.results import ResultBundle
-from profile_unfolding.theta import ThetaProfiler
 from profile_unfolding.training import seed_everything
 from profile_unfolding.wfunctions import build_w_grid, load_wfunction, make_wfunction
 
@@ -81,9 +81,10 @@ def main(argv=None) -> int:
     exp = build_experiment(cfg.experiment, seed=seed, verbose=verbose)
     print(exp.describe())
 
-    wfunc = wgrid = profiler = None
+    wfunc, winsorize = None, None
     if any(METHODS[key].profile for key in method_keys):
         w_cfg = cfg.wfunction
+        winsorize = w_cfg.get("winsorize_pct", 99.0)
         if w_cfg.get("load", None):
             print(f"\n>>> loading the w-function from {w_cfg.load}")
             wfunc = load_wfunction(w_cfg, w_cfg.load, exp, device)
@@ -91,26 +92,16 @@ def main(argv=None) -> int:
             print(f"\n>>> building the w-function ({w_cfg.topology})")
             wfunc = make_wfunction(w_cfg, exp, device, seed=seed, verbose=verbose)
             wfunc.save(str(out_dir / "w_function.pt"))
-        print("\n>>> evaluating the w-function on the theta grid")
-        wgrid = build_w_grid(wfunc, exp, exp.nuisance.grid,
-                             winsorize_pct=w_cfg.get("winsorize_pct", 99.0),
-                             verbose=verbose)
-        theta_cfg = cfg.get("theta", {})
-        profiler = ThetaProfiler(
-            grid=wgrid, data_weights=exp.data.w,
-            penalty_center=theta_cfg.get("penalty_center", None),
-            penalty_sigma=float(theta_cfg.get("penalty_sigma", 1.0)),
-            data_idx=exp.split_idx("data", theta_cfg.get("split", "fit")))
-        print(profiler.scan_table())
 
     bundles = {key: ResultBundle.for_method(key) for key in method_keys}
     t_start = time.time()
     last_run = first_run + n_runs
+    tables = {}             # w on theta grids, shared by the runs of this job
     for run_index in range(first_run, last_run):
         print(f"\n{'=' * 70}\n>>> run {run_index + 1}/{last_run}\n{'=' * 70}")
         ctx = RunContext(exp=exp, device=device, seed=seed + 1000 * run_index,
-                         run_index=run_index, wfunc=wfunc, wgrid=wgrid,
-                         profiler=profiler, verbose=verbose)
+                         run_index=run_index, wfunc=wfunc, winsorize_pct=winsorize,
+                         verbose=verbose, tables=tables)
         for key in method_keys:
             method = build_method(key, cfg)
             print(f"\n--- {method.label} (run {run_index + 1}/{last_run}) ---")
@@ -131,7 +122,10 @@ def main(argv=None) -> int:
     (out_dir / "summary.txt").write_text(table + "\n")
     results.write_csv(ordered, out_dir / "summary.csv")
 
-    wgrids = {b.label: wgrid for b in ordered if b.profile}
+    # each profiled method is evaluated with w at its own theta-hat values
+    wgrids = {b.label: build_w_grid(wfunc, exp, sorted({float(r.theta) for r in b.runs}),
+                                    winsorize_pct=winsorize, verbose=False)
+              for b in ordered if b.profile}
     reco_bins = results.reco_bins(exp, split, int(cfg.run.n_bins),
                                   results.reco_xlims(cfg.get("plot", {})))
     for bundle in ordered:

@@ -1,4 +1,9 @@
-# Two-channel Gaussian experiment.
+# Two-channel Gaussian experiment. X ~ N(0, 1), Y1 = X + Z1, Y2 = X + theta Z2;
+# Simulation at theta = 1, Data at theta = 1.5 with the weight N(0.8, 1) / N(0, 1).
+# All six methods share the nominal Simulation and the analytic w.
+# Nuisance updates: Profile RAN trains theta by gradient for a search phase and
+# fixes it at its step average; Profile OmniFold uses the EM M-step on its own
+# grid from several starts; Profile AUSSIE trains theta by gradient throughout.
 
 run:
   n_runs: 5
@@ -25,7 +30,7 @@ experiment:
     true_value: 1.5
     init: 1.0
     train_range: [0.5, 2.5]
-    search_range: [0.8, 2.0]
+    search_range: [0.8, 2.0]   # theta is kept in this range
     grid_points: 30
     include_anchors: true
 
@@ -35,11 +40,6 @@ wfunction:
   clip_min: 0.0
   clip_max: 1000.0
   winsorize_pct: null
-
-theta:
-  split: fit               # Data events of the train + val splits
-  penalty_center: null
-  penalty_sigma: 1.0
 
 method_defaults:
   ran:
@@ -56,9 +56,7 @@ method_defaults:
     reco_val_bins: 20      # per detector feature, binned jointly for selection
     pretrain_steps: 50
     pretrain_lr: 1.0e-3
-    theta_warmup_epochs: 0
-    theta_update_every: 5
-    generator: {width: 50, depth: 3, norm: batch, dropout: 0.0, output: exp}
+    generator: {width: 50, depth: 3, norm: batch, dropout: 0.0, output: log_softplus}
     critic: {width: 50, depth: 3, norm: layer, dropout: 0.0, spectral_norm: null, clamp: 10.0}
     optimizer_generator: {name: rmsprop, lr: 2.0e-4}
     optimizer_critic: {name: rmsprop, lr: 2.0e-4}
@@ -77,45 +75,50 @@ method_defaults:
 
   aussie:
     epochs: 200
-    batch_size: 8192
-    patience: null
-    selection: reco_vlc             # val_loss | reco_vlc
+    batch_size: 2048
+    patience: 20
     log_every: 20
-    theta_mode: grid       # grid | gradient
-    theta_warmup_epochs: 20
-    theta_update_every: 10
-    kernel_scale: 1.0
+    kernel_scale: median
     kernel_p: 2.0
     weight_regularizer: null
     weight_clamp: 10.0     # on nu(z)
     effective_clamp: 10.0  # on nu(z) w during training
-    unfolder: {width: 32, depth: 3, act: silu}
+    unfolder: {width: 50, depth: 3, act: silu, dropout: 0.0}
     optimizer: {name: radam, lr: 1.0e-3, weight_decay: 0.0}
-    optimizer_theta: {name: sgd, lr: 1.0e-2, momentum: 0.0}   # theta_mode: gradient
+    optimizer_theta: {name: sgd, lr: 1.0e-2, momentum: 0.0}   # Profile AUSSIE's theta
     classifier:
-      width: 32
+      width: 50
       depth: 3
       act: silu
+      norm: layer
+      dropout: 0.0
       epochs: 50
       patience: 10
-      batch_size: 8192
+      batch_size: 512
       log_every: 10
       optimizer: {name: adam, lr: 5.0e-3}
 
 methods:
-  ran:
-    generator: {output: log_softplus}
   profile_ran:
     critic: {spectral_norm: false}
-    generator: {output: log_softplus}   # the exp head lets the weight scale collapse
     lambda_smooth: 10.0          # curvature penalty on log g, finite step 0.1 in standardized z
     smooth_step: 0.1
     smooth_order: 2
     ema_half_lives: [500, 2000, 8000]   # EMA generators (in generator updates), selected by reco VLC
     snapshot_window: 5           # also the average of the last 5 generators
     differentiable_norm: true    # WGAN generator term blind to the weight scale
+    # theta: trained from the first epoch for 170 (the search phase), fixed at its
+    # average over epochs 11-170, then 450 epochs at fixed theta
+    epochs: 620
+    theta_freeze_epochs: 170
+    theta_average_skip_epochs: 10
+    optimizer_theta: {name: adam, lr: 1.0e-3}
+  profile_omnifold:              # the original recipe (arXiv:2512.07074)
+    classifier: {epochs: 20, patience: 3}
+    grid: {search_range: [1.0, 2.0], points: 30}   # the M-step grid
+    theta_init_list: [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9]
   profile_aussie:
-    lambda_smooth: 1.0           # curvature penalty on log nu, finite step 0.1 in standardized z
+    lambda_smooth: 1.0           # curvature penalty on log nu
     smooth_step: 0.1
     smooth_order: 2
 
